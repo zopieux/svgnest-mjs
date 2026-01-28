@@ -130,7 +130,12 @@ export function calculateNFP({ pair, searchEdges, useHoles }: { pair: NfpPair; s
             nfp = GeometryUtil.noFitPolygon(A, B, false, searchEdges);
         }
         else {
-            nfp = minkowskiDifference(A, B);
+            // Fast path for two rectangles
+            if (GeometryUtil.isRectangle(A, 0.001) && GeometryUtil.isRectangle(B, 0.001)) {
+                nfp = GeometryUtil.noFitPolygonRectangleOutside(A, B);
+            } else {
+                nfp = minkowskiDifference(A, B);
+            }
         }
         
         if (!nfp || nfp.length === 0) {

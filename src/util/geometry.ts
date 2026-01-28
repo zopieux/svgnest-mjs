@@ -1229,6 +1229,43 @@ export const GeometryUtil = {
     ]];
   },
 
+  // Fast NFP for two rectangles (outside/no-fit case)
+  // The Minkowski sum of two axis-aligned rectangles is also a rectangle
+  noFitPolygonRectangleOutside: function (A: Point[], B: Point[]): Point[][] | null {
+    // Get bounds of A
+    let minAx = A[0].X, minAy = A[0].Y, maxAx = A[0].X, maxAy = A[0].Y;
+    for (let i = 1; i < A.length; i++) {
+      if (A[i].X < minAx) minAx = A[i].X;
+      if (A[i].Y < minAy) minAy = A[i].Y;
+      if (A[i].X > maxAx) maxAx = A[i].X;
+      if (A[i].Y > maxAy) maxAy = A[i].Y;
+    }
+    // widthA and heightA not needed - we use minAx/maxAx directly
+
+    // Get bounds of B
+    let minBx = B[0].X, minBy = B[0].Y, maxBx = B[0].X, maxBy = B[0].Y;
+    for (let i = 1; i < B.length; i++) {
+      if (B[i].X < minBx) minBx = B[i].X;
+      if (B[i].Y < minBy) minBy = B[i].Y;
+      if (B[i].X > maxBx) maxBx = B[i].X;
+      if (B[i].Y > maxBy) maxBy = B[i].Y;
+    }
+    const widthB = maxBx - minBx;
+    const heightB = maxBy - minBy;
+
+    // For NFP of A and B (outside), we compute where B's reference point can be
+    // when B is placed touching A from outside
+    // The result is a rectangle enlarged by B's dimensions
+    const nfp = [
+      { X: minAx - widthB + B[0].X - minBx, Y: minAy - heightB + B[0].Y - minBy },
+      { X: maxAx + B[0].X - minBx, Y: minAy - heightB + B[0].Y - minBy },
+      { X: maxAx + B[0].X - minBx, Y: maxAy + B[0].Y - minBy },
+      { X: minAx - widthB + B[0].X - minBx, Y: maxAy + B[0].Y - minBy }
+    ];
+
+    return [nfp];
+  },
+
   noFitPolygon: function (A: Polygon, B: Polygon, inside: boolean, searchEdges?: boolean): Point[][] | null {
     if (!A || A.length < 3 || !B || B.length < 3) {
       return null;
