@@ -2,38 +2,56 @@ import ClipperLib from 'js-clipper';
 import GeometryUtil from './util/geometry.js';
 import { Point, Polygon, Config, Placement, Result } from './types.js';
 
-function clonePolygon(polygon: Polygon): Polygon {
-  const clone: Point[] = [];
-  for (let i = 0; i < polygon.length; i++) {
-    clone.push({
-      X: polygon[i].X,
-      Y: polygon[i].Y
-    });
+// Pre-computed sin/cos cache for common rotation angles
+const sinCosCache = new Map<number, { sin: number; cos: number }>();
+
+function getSinCos(degrees: number): { sin: number; cos: number } {
+  let cached = sinCosCache.get(degrees);
+  if (!cached) {
+    const angle = degrees * Math.PI / 180;
+    cached = { sin: Math.sin(angle), cos: Math.cos(angle) };
+    sinCosCache.set(degrees, cached);
   }
-  return clone as Polygon;
+  return cached;
+}
+
+function clonePolygon(polygon: Polygon): Polygon {
+  const len = polygon.length;
+  const clone = new Array(len) as Polygon;
+  for (let i = 0; i < len; i++) {
+    clone[i] = { X: polygon[i].X, Y: polygon[i].Y };
+  }
+  return clone;
 }
 
 function scalePolygon(polygon: Point[], scale: number): Point[] {
-  const clone: Point[] = [];
-  for (let i = 0; i < polygon.length; i++) {
-    clone.push({
-      X: polygon[i].X / scale,
-      Y: polygon[i].Y / scale
-    });
+  const invScale = 1 / scale;
+  const len = polygon.length;
+  const clone = new Array(len);
+  for (let i = 0; i < len; i++) {
+    clone[i] = { X: polygon[i].X * invScale, Y: polygon[i].Y * invScale };
   }
   return clone;
 }
 
 function rotatePolygon(polygon: Polygon, degrees: number): Polygon {
-  const rotated = [] as unknown as Polygon;
-  const angle = degrees * Math.PI / 180;
-  for (let i = 0; i < polygon.length; i++) {
+  if (degrees === 0) {
+    // Fast path for no rotation
+    const rotated = clonePolygon(polygon);
+    if (polygon.children && polygon.children.length > 0) {
+      rotated.children = polygon.children.map(c => clonePolygon(c));
+    }
+    return rotated;
+  }
+
+  const { sin, cos } = getSinCos(degrees);
+  const len = polygon.length;
+  const rotated = new Array(len) as unknown as Polygon;
+  
+  for (let i = 0; i < len; i++) {
     const x = polygon[i].X;
     const y = polygon[i].Y;
-    const x1 = x * Math.cos(angle) - y * Math.sin(angle);
-    const y1 = x * Math.sin(angle) + y * Math.cos(angle);
-
-    rotated.push({ X: x1, Y: y1 });
+    rotated[i] = { X: x * cos - y * sin, Y: x * sin + y * cos };
   }
 
   if (polygon.children && polygon.children.length > 0) {
@@ -44,6 +62,33 @@ function rotatePolygon(polygon: Polygon, degrees: number): Polygon {
   }
 
   return rotated;
+}
+
+// Fast NFP cache key generator (avoids JSON.stringify overhead)
+function makeNfpKey(A: number, B: number, inside: boolean, Arotation: number, Brotation: number): string {
+  return `${A}|${B}|${inside ? 1 : 0}|${Arotation}|${Brotation}`;
+}
+
+// Fast bounds calculation for placement evaluation
+function getPointsBounds(points: Point[]): { width: number; height: number; x: number; y: number } | null {
+  const len = points.length;
+  if (len === 0) return null;
+  
+  let xmin = points[0].X;
+  let xmax = xmin;
+  let ymin = points[0].Y;
+  let ymax = ymin;
+
+  for (let i = 1; i < len; i++) {
+    const x = points[i].X;
+    const y = points[i].Y;
+    if (x < xmin) xmin = x;
+    else if (x > xmax) xmax = x;
+    if (y < ymin) ymin = y;
+    else if (y > ymax) ymax = y;
+  }
+
+  return { x: xmin, y: ymin, width: xmax - xmin, height: ymax - ymin };
 }
 
 interface PlacePathsParams {
@@ -60,13 +105,14 @@ export function placePaths({ binPolygon, paths, ids, rotations, config, nfpCache
     return null;
   }
 
-  const rotated: Polygon[] = [];
-  for (let i = 0; i < paths.length; i++) {
+  const pathCount = paths.length;
+  const rotated: Polygon[] = new Array(pathCount);
+  for (let i = 0; i < pathCount; i++) {
     const r = rotatePolygon(paths[i], rotations[i]);
     r.rotation = rotations[i];
     r.source = paths[i].source;
     r.id = ids[i];
-    rotated.push(r);
+    rotated[i] = r;
   }
 
   let pathsToPlace = rotated;
@@ -74,7 +120,10 @@ export function placePaths({ binPolygon, paths, ids, rotations, config, nfpCache
   const allplacements: Placement[][] = [];
   let fitness = 0;
   const binarea = Math.abs(GeometryUtil.polygonArea(binPolygon));
-  let key: string, nfp: Point[][];
+  
+  // Pre-compute area threshold
+  const areaThreshold = 0.1 * config.clipperScale * config.clipperScale;
+  const cleanTolerance = 0.0001 * config.clipperScale;
 
   while (pathsToPlace.length > 0) {
     const placed: Polygon[] = [];
@@ -84,20 +133,23 @@ export function placePaths({ binPolygon, paths, ids, rotations, config, nfpCache
 
     for (let i = 0; i < pathsToPlace.length; i++) {
       const path = pathsToPlace[i];
+      const pathId = path.id!;
+      const pathRotation = path.rotation!;
 
-      key = JSON.stringify({ A: -1, B: path.id, inside: true, Arotation: 0, Brotation: path.rotation });
-      const binNfp = nfpCache[key];
+      const binKey = makeNfpKey(-1, pathId, true, 0, pathRotation);
+      const binNfp = nfpCache[binKey];
 
       if (!binNfp || binNfp.length === 0) {
         continue;
       }
 
+      // Check if all needed NFPs exist
       let error = false;
-      for (let j = 0; j < placed.length; j++) {
-        key = JSON.stringify({ A: placed[j].id, B: path.id, inside: false, Arotation: placed[j].rotation, Brotation: path.rotation });
-        nfp = nfpCache[key];
-
-        if (!nfp) {
+      const placedLen = placed.length;
+      for (let j = 0; j < placedLen; j++) {
+        const placedPart = placed[j];
+        const key = makeNfpKey(placedPart.id!, pathId, false, placedPart.rotation!, pathRotation);
+        if (!nfpCache[key]) {
           error = true;
           break;
         }
@@ -108,15 +160,24 @@ export function placePaths({ binPolygon, paths, ids, rotations, config, nfpCache
       }
 
       let position: Placement | null = null;
-      if (placed.length === 0) {
+      
+      if (placedLen === 0) {
+        // First part - find leftmost position
+        const path0X = path[0].X;
+        const path0Y = path[0].Y;
+        let minX = Infinity;
+        
         for (let j = 0; j < binNfp.length; j++) {
-          for (let k = 0; k < binNfp[j].length; k++) {
-            if (position === null || binNfp[j][k].X - path[0].X < position.x) {
+          const nfpPart = binNfp[j];
+          for (let k = 0; k < nfpPart.length; k++) {
+            const candidateX = nfpPart[k].X - path0X;
+            if (candidateX < minX) {
+              minX = candidateX;
               position = {
-                x: binNfp[j][k].X - path[0].X,
-                y: binNfp[j][k].Y - path[0].Y,
-                id: path.id!,
-                rotation: path.rotation!
+                x: candidateX,
+                y: nfpPart[k].Y - path0Y,
+                id: pathId,
+                rotation: pathRotation
               };
             }
           }
@@ -129,36 +190,43 @@ export function placePaths({ binPolygon, paths, ids, rotations, config, nfpCache
         continue;
       }
 
-      const clipperBinNfp: Point[][] = [];
+      // Clone and scale bin NFP
+      const clipperBinNfp: Point[][] = new Array(binNfp.length);
       for (let j = 0; j < binNfp.length; j++) {
-        clipperBinNfp.push(clonePolygon(binNfp[j]));
+        clipperBinNfp[j] = clonePolygon(binNfp[j]);
       }
-
       ClipperLib.JS.ScaleUpPaths(clipperBinNfp, config.clipperScale);
 
       let clipper = new ClipperLib.Clipper();
       const combinedNfp = new ClipperLib.Paths();
 
-      for (let j = 0; j < placed.length; j++) {
-        key = JSON.stringify({ A: placed[j].id, B: path.id, inside: false, Arotation: placed[j].rotation, Brotation: path.rotation });
-        nfp = nfpCache[key];
+      // Add all placed parts' NFPs
+      for (let j = 0; j < placedLen; j++) {
+        const placedPart = placed[j];
+        const key = makeNfpKey(placedPart.id!, pathId, false, placedPart.rotation!, pathRotation);
+        const nfp = nfpCache[key];
 
-        if (!nfp) {
-          continue;
-        }
+        if (!nfp) continue;
+
+        const px = placements[j].x;
+        const py = placements[j].y;
 
         for (let k = 0; k < nfp.length; k++) {
-          let clone = clonePolygon(nfp[k]);
-          for (let m = 0; m < clone.length; m++) {
-            clone[m].X += placements[j].x;
-            clone[m].Y += placements[j].y;
+          const nfpPart = nfp[k];
+          const nfpLen = nfpPart.length;
+          const clone = new Array(nfpLen) as Polygon;
+          
+          for (let m = 0; m < nfpLen; m++) {
+            clone[m] = { X: nfpPart[m].X + px, Y: nfpPart[m].Y + py };
           }
 
           ClipperLib.JS.ScaleUpPath(clone, config.clipperScale);
-          clone = ClipperLib.Clipper.CleanPolygon(clone, 0.0001 * config.clipperScale);
-          const area = Math.abs(ClipperLib.Clipper.Area(clone));
-          if (clone.length > 2 && area > 0.1 * config.clipperScale * config.clipperScale) {
-            clipper.AddPath(clone, ClipperLib.PolyType.ptSubject, true);
+          const cleaned = ClipperLib.Clipper.CleanPolygon(clone, cleanTolerance);
+          if (cleaned && cleaned.length > 2) {
+            const area = Math.abs(ClipperLib.Clipper.Area(cleaned));
+            if (area > areaThreshold) {
+              clipper.AddPath(cleaned, ClipperLib.PolyType.ptSubject, true);
+            }
           }
         }
       }
@@ -176,28 +244,45 @@ export function placePaths({ binPolygon, paths, ids, rotations, config, nfpCache
         continue;
       }
 
-      finalNfp = ClipperLib.Clipper.CleanPolygons(finalNfp, 0.0001 * config.clipperScale);
+      finalNfp = ClipperLib.Clipper.CleanPolygons(finalNfp, cleanTolerance);
 
+      // Filter invalid polygons
+      const validNfp: Point[][] = [];
       for (let j = 0; j < finalNfp.length; j++) {
-        const area = Math.abs(ClipperLib.Clipper.Area(finalNfp[j]));
-        if (finalNfp[j].length < 3 || area < 0.1 * config.clipperScale * config.clipperScale) {
-          finalNfp.splice(j, 1);
-          j--;
+        if (finalNfp[j].length >= 3) {
+          const area = Math.abs(ClipperLib.Clipper.Area(finalNfp[j]));
+          if (area >= areaThreshold) {
+            validNfp.push(finalNfp[j]);
+          }
         }
       }
 
-      if (!finalNfp || finalNfp.length === 0) {
+      if (validNfp.length === 0) {
         continue;
       }
 
-      const f: Point[][] = [];
-      for (let j = 0; j < finalNfp.length; j++) {
-        f.push(scalePolygon(finalNfp[j], config.clipperScale));
+      // Scale down final NFPs
+      const f: Point[][] = new Array(validNfp.length);
+      for (let j = 0; j < validNfp.length; j++) {
+        f[j] = scalePolygon(validNfp[j], config.clipperScale);
       }
       
       let minarea: number | null = null;
       let minx: number | null = null;
-      let shiftvector: Placement;
+      let shiftvector: Placement | null = null;
+
+      const path0X = path[0].X;
+      const path0Y = path[0].Y;
+
+      // Pre-compute placed points for bounds calculation
+      let totalPlacedPoints = 0;
+      for (let m = 0; m < placedLen; m++) {
+        totalPlacedPoints += placed[m].length;
+      }
+      const pathLen = path.length;
+      
+      // Reusable array for bounds calculation
+      const allpoints: Point[] = new Array(totalPlacedPoints + pathLen);
 
       for (let j = 0; j < f.length; j++) {
         const nf = f[j];
@@ -206,41 +291,46 @@ export function placePaths({ binPolygon, paths, ids, rotations, config, nfpCache
         }
 
         for (let k = 0; k < nf.length; k++) {
-          const allpoints: Point[] = [];
-          for (let m = 0; m < placed.length; m++) {
-            for (let n = 0; n < placed[m].length; n++) {
-              allpoints.push({ X: placed[m][n].X + placements[m].x, Y: placed[m][n].Y + placements[m].y });
+          const shiftX = nf[k].X - path0X;
+          const shiftY = nf[k].Y - path0Y;
+
+          // Fill allpoints array
+          let idx = 0;
+          for (let m = 0; m < placedLen; m++) {
+            const placedPart = placed[m];
+            const px = placements[m].x;
+            const py = placements[m].y;
+            for (let n = 0; n < placedPart.length; n++) {
+              allpoints[idx++] = { X: placedPart[n].X + px, Y: placedPart[n].Y + py };
             }
           }
-
-          shiftvector = {
-            x: nf[k].X - path[0].X,
-            y: nf[k].Y - path[0].Y,
-            id: path.id!,
-            rotation: path.rotation!,
-            nfp: combinedNfp
-          };
-
-          for (let m = 0; m < path.length; m++) {
-            allpoints.push({ X: path[m].X + shiftvector.x, Y: path[m].Y + shiftvector.y });
+          for (let m = 0; m < pathLen; m++) {
+            allpoints[idx++] = { X: path[m].X + shiftX, Y: path[m].Y + shiftY };
           }
 
-          const rectbounds = GeometryUtil.getPolygonBounds(allpoints);
+          const rectbounds = getPointsBounds(allpoints);
           if (rectbounds) {
             const area = rectbounds.width * 2 + rectbounds.height;
 
-            if (minarea === null || area < minarea || (GeometryUtil.almostEqual(minarea, area) && (minx === null || shiftvector.x < minx))) {
+            if (minarea === null || area < minarea || (GeometryUtil.almostEqual(minarea, area) && (minx === null || shiftX < minx))) {
               minarea = area;
               minwidth = rectbounds.width;
-              position = shiftvector;
-              minx = shiftvector.x;
+              shiftvector = {
+                x: shiftX,
+                y: shiftY,
+                id: pathId,
+                rotation: pathRotation,
+                nfp: combinedNfp
+              };
+              minx = shiftX;
             }
           }
         }
       }
-      if (position) {
+      
+      if (shiftvector) {
         placed.push(path);
-        placements.push(position);
+        placements.push(shiftvector);
       }
     }
 
@@ -248,14 +338,11 @@ export function placePaths({ binPolygon, paths, ids, rotations, config, nfpCache
       fitness += minwidth / binarea;
     }
 
-    for (let i = 0; i < placed.length; i++) {
-      const index = pathsToPlace.indexOf(placed[i]);
-      if (index >= 0) {
-        pathsToPlace.splice(index, 1);
-      }
-    }
+    // Remove placed parts (use filter instead of splice for efficiency)
+    const placedSet = new Set(placed);
+    pathsToPlace = pathsToPlace.filter(p => !placedSet.has(p));
 
-    if (placements && placements.length > 0) {
+    if (placements.length > 0) {
       allplacements.push(placements);
     }
     else {

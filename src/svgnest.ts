@@ -1,5 +1,10 @@
 import SvgParser from './util/parser.js';
 import GeometryUtil from './util/geometry.js';
+
+// Fast NFP cache key generator (must match placement-logic.ts)
+function makeNfpKey(A: number, B: number, inside: boolean, Arotation: number, Brotation: number): string {
+  return `${A}|${B}|${inside ? 1 : 0}|${Arotation}|${Brotation}`;
+}
 import GeneticAlgorithm, { Individual } from './genetic-algorithm.js';
 import ClipperLib from 'js-clipper';
 // @ts-ignore
@@ -22,7 +27,7 @@ export class SvgNest {
   private binBounds: { x: number; y: number; width: number; height: number } | null = null;
   private nfpCache: Record<string, Point[][]> = {};
   private configData: Config = {
-    clipperScale: 10000000,
+    clipperScale: 1000000, // Reduced from 10^7 to 10^6 to avoid BigInt overhead
     curveTolerance: 0.3,
     spacing: 0,
     rotations: 4,
@@ -373,7 +378,7 @@ export class SvgNest {
     for (let i = 0; i < placelist.length; i++) {
       const part = placelist[i];
       key = { A: binPolygon.id, B: part.id, inside: true, Arotation: 0, Brotation: rotations[i] };
-      const skey = JSON.stringify(key);
+      const skey = makeNfpKey(binPolygon.id!, part.id!, true, 0, rotations[i]);
       if (!this.nfpCache[skey]) {
         nfpPairs.push({ A: binPolygon, B: part, key: key });
       }
@@ -383,7 +388,7 @@ export class SvgNest {
       for (let j = 0; j < i; j++) {
         const placed = placelist[j];
         key = { A: placed.id, B: part.id, inside: false, Arotation: rotations[j], Brotation: rotations[i] };
-        const sskey = JSON.stringify(key);
+        const sskey = makeNfpKey(placed.id!, part.id!, false, rotations[j], rotations[i]);
         if (!this.nfpCache[sskey]) {
           nfpPairs.push({ A: placed, B: part, key: key });
         }
@@ -404,8 +409,8 @@ export class SvgNest {
             const Nfp = generatedNfp[i];
 
             if (Nfp) {
-              const key = JSON.stringify(Nfp.key);
-              this.nfpCache[key] = Nfp.value;
+              const nfpKeyStr = makeNfpKey(Nfp.key.A, Nfp.key.B, Nfp.key.inside, Nfp.key.Arotation, Nfp.key.Brotation);
+              this.nfpCache[nfpKeyStr] = Nfp.value;
             }
           }
         }

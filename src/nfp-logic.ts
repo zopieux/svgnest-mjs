@@ -47,11 +47,14 @@ function rotatePolygon(polygon: Polygon, angle: number): Polygon {
     return rotated;
 }
 
+// Scale factor for Minkowski sum
+const MINKOWSKI_SCALE = 1000000;
+
 function minkowskiDifference(A: Polygon, B: Polygon): Point[][] {
     const Ac = clonePolygon(A);
-    ClipperLib.JS.ScaleUpPath(Ac, 10000000);
+    ClipperLib.JS.ScaleUpPath(Ac, MINKOWSKI_SCALE);
     const Bc = clonePolygon(B);
-    ClipperLib.JS.ScaleUpPath(Bc, 10000000);
+    ClipperLib.JS.ScaleUpPath(Bc, MINKOWSKI_SCALE);
     for (let i = 0; i < Bc.length; i++) {
         Bc[i].X *= -1;
         Bc[i].Y *= -1;
@@ -60,10 +63,12 @@ function minkowskiDifference(A: Polygon, B: Polygon): Point[][] {
     let clipperNfp: Point[] = [];
 
     let largestArea: number | null = null;
+    const invScale = 1 / MINKOWSKI_SCALE;
     for (let i = 0; i < solution.length; i++) {
-        const n: Point[] = [];
-        for (let j = 0; j < solution[i].length; j++) {
-            n.push({ X: solution[i][j].X / 10000000, Y: solution[i][j].Y / 10000000 });
+        const slen = solution[i].length;
+        const n: Point[] = new Array(slen);
+        for (let j = 0; j < slen; j++) {
+            n[j] = { X: solution[i][j].X * invScale, Y: solution[i][j].Y * invScale };
         }
         const sarea = GeometryUtil.polygonArea(n);
         if (largestArea === null || largestArea > sarea) {
@@ -72,9 +77,11 @@ function minkowskiDifference(A: Polygon, B: Polygon): Point[][] {
         }
     }
 
+    const b0x = B[0].X;
+    const b0y = B[0].Y;
     for (let i = 0; i < clipperNfp.length; i++) {
-        clipperNfp[i].X += B[0].X;
-        clipperNfp[i].Y += B[0].Y;
+        clipperNfp[i].X += b0x;
+        clipperNfp[i].Y += b0y;
     }
 
     return [clipperNfp];

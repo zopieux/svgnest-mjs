@@ -1,13 +1,11 @@
 import { Point, Polygon } from '../types.js';
 
 // floating point comparison tolerance
-const TOL = Math.pow(10, -9);
+const TOL = 1e-9;
 
+// Optimized almostEqual - avoid function call overhead for the common case
 function _almostEqual(a: number, b: number, tolerance?: number): boolean {
-  if (tolerance === undefined) {
-    tolerance = TOL;
-  }
-  return Math.abs(a - b) < tolerance;
+  return Math.abs(a - b) < (tolerance ?? TOL);
 }
 
 function _withinDistance(p1: Point, p2: Point, distance: number): boolean {
