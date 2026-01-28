@@ -70,27 +70,6 @@ function makeNfpKey(A: number, B: number, inside: boolean, Arotation: number, Br
 }
 
 // Fast bounds calculation for placement evaluation
-function getPointsBounds(points: Point[]): { width: number; height: number; x: number; y: number } | null {
-  const len = points.length;
-  if (len === 0) return null;
-  
-  let xmin = points[0].X;
-  let xmax = xmin;
-  let ymin = points[0].Y;
-  let ymax = ymin;
-
-  for (let i = 1; i < len; i++) {
-    const x = points[i].X;
-    const y = points[i].Y;
-    if (x < xmin) xmin = x;
-    else if (x > xmax) xmax = x;
-    if (y < ymin) ymin = y;
-    else if (y > ymax) ymax = y;
-  }
-
-  return { x: xmin, y: ymin, width: xmax - xmin, height: ymax - ymin };
-}
-
 interface PlacePathsParams {
   binPolygon: Polygon;
   paths: Polygon[];
@@ -273,16 +252,26 @@ export function placePaths({ binPolygon, paths, ids, rotations, config, nfpCache
 
       const path0X = path[0].X;
       const path0Y = path[0].Y;
-
-      // Pre-compute placed points for bounds calculation
-      let totalPlacedPoints = 0;
-      for (let m = 0; m < placedLen; m++) {
-        totalPlacedPoints += placed[m].length;
-      }
       const pathLen = path.length;
+
+      // Pre-compute placed parts bounds contribution
+      // We track xmin, xmax, ymin, ymax for all placed parts (excluding current shift)
+      let placedXmin = Infinity, placedXmax = -Infinity;
+      let placedYmin = Infinity, placedYmax = -Infinity;
       
-      // Reusable array for bounds calculation
-      const allpoints: Point[] = new Array(totalPlacedPoints + pathLen);
+      for (let m = 0; m < placedLen; m++) {
+        const placedPart = placed[m];
+        const px = placements[m].x;
+        const py = placements[m].y;
+        for (let n = 0; n < placedPart.length; n++) {
+          const x = placedPart[n].X + px;
+          const y = placedPart[n].Y + py;
+          if (x < placedXmin) placedXmin = x;
+          if (x > placedXmax) placedXmax = x;
+          if (y < placedYmin) placedYmin = y;
+          if (y > placedYmax) placedYmax = y;
+        }
+      }
 
       for (let j = 0; j < f.length; j++) {
         const nf = f[j];
@@ -294,36 +283,34 @@ export function placePaths({ binPolygon, paths, ids, rotations, config, nfpCache
           const shiftX = nf[k].X - path0X;
           const shiftY = nf[k].Y - path0Y;
 
-          // Fill allpoints array
-          let idx = 0;
-          for (let m = 0; m < placedLen; m++) {
-            const placedPart = placed[m];
-            const px = placements[m].x;
-            const py = placements[m].y;
-            for (let n = 0; n < placedPart.length; n++) {
-              allpoints[idx++] = { X: placedPart[n].X + px, Y: placedPart[n].Y + py };
-            }
-          }
+          // Compute bounds inline - include path points with shift
+          let xmin = placedXmin, xmax = placedXmax;
+          let ymin = placedYmin, ymax = placedYmax;
+          
           for (let m = 0; m < pathLen; m++) {
-            allpoints[idx++] = { X: path[m].X + shiftX, Y: path[m].Y + shiftY };
+            const x = path[m].X + shiftX;
+            const y = path[m].Y + shiftY;
+            if (x < xmin) xmin = x;
+            else if (x > xmax) xmax = x;
+            if (y < ymin) ymin = y;
+            else if (y > ymax) ymax = y;
           }
 
-          const rectbounds = getPointsBounds(allpoints);
-          if (rectbounds) {
-            const area = rectbounds.width * 2 + rectbounds.height;
+          const width = xmax - xmin;
+          const height = ymax - ymin;
+          const area = width * 2 + height;
 
-            if (minarea === null || area < minarea || (GeometryUtil.almostEqual(minarea, area) && (minx === null || shiftX < minx))) {
-              minarea = area;
-              minwidth = rectbounds.width;
-              shiftvector = {
-                x: shiftX,
-                y: shiftY,
-                id: pathId,
-                rotation: pathRotation,
-                nfp: combinedNfp
-              };
-              minx = shiftX;
-            }
+          if (minarea === null || area < minarea || (GeometryUtil.almostEqual(minarea, area) && (minx === null || shiftX < minx))) {
+            minarea = area;
+            minwidth = width;
+            shiftvector = {
+              x: shiftX,
+              y: shiftY,
+              id: pathId,
+              rotation: pathRotation,
+              nfp: combinedNfp
+            };
+            minx = shiftX;
           }
         }
       }
