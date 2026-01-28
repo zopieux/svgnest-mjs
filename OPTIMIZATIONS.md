@@ -2,23 +2,26 @@
 
 ## Summary
 
-Optimizations focused on reducing computational overhead while maintaining algorithm correctness.
+This document tracks performance optimizations applied to the SVGnest library.
 The genetic algorithm's inherent randomness means results vary between runs, but efficiency
 remains within 10% of baseline.
 
+**Overall speedup: ~2.8x** (stress test: 6.5s → 2.3s)
+
 ## Key Optimizations
 
-### 1. WebAssembly Clipper (js-angusj-clipper)
+### 1. WebAssembly Clipper (js-angusj-clipper) ⭐ Major
 - **Impact**: ~2.8x speedup on stress test (6.5s → 2.3s)
 - **Rationale**: Replaces pure JS clipper with WebAssembly implementation
 - **Details**:
   - Uses `js-angusj-clipper/web` for browser compatibility
-  - Async initialization required before use
+  - Async initialization required before use via `initClipper()`
   - Workers auto-initialize on startup
-  - Same API wrapper adapts {X,Y} ↔ {x,y} coordinate formats
+  - Adapter layer translates `{X,Y}` ↔ `{x,y}` coordinate formats
+  - Provides `Clipper` and `ClipperOffset` wrapper classes
 
 ### 2. Reduced Clipper Scale (10^7 → 10^6)
-- **Impact**: Marginal - still triggers BigInt operations for intersection calculations
+- **Impact**: Marginal with WASM clipper (was more significant with pure JS)
 - **Rationale**: Smaller scale values reduce numerical overflow frequency
 - **Trade-off**: Slightly less precision, but sufficient for typical SVG coordinates
 
@@ -42,28 +45,52 @@ remains within 10% of baseline.
 ### 6. Rectangle Fast Path for NFP
 - Added `noFitPolygonRectangleOutside()` for rectangle-to-rectangle NFP
 - Computes Minkowski sum analytically without calling Clipper
-- Avoids expensive BigInt operations for axis-aligned rectangles
+- Avoids polygon clipping entirely for axis-aligned rectangles
 
 ### 7. Geometry Micro-optimizations
 - Inlined tolerance value in `_almostEqual` using nullish coalescing
 - Pre-computed inverse scale factors for division-by-multiplication
 
+## Architecture
+
+```
+svgnest.ts          - Main API, SVG parsing, polygon preprocessing
+  ↓
+genetic-algorithm.ts - GA population management, crossover, mutation
+  ↓
+placement-logic.ts  - Places parts using NFP cache, uses clipper for boolean ops
+  ↓
+nfp-logic.ts        - Computes No-Fit Polygons using Minkowski sum
+  ↓
+util/clipper.ts     - WASM clipper adapter (js-angusj-clipper)
+util/geometry.ts    - Pure JS geometry utilities
+```
+
 ## Bottleneck Analysis
 
-~~The main performance bottleneck was the js-clipper library's BigInteger implementation:~~
-~~- Uses a slow JSBN (JavaScript BigNumber) polyfill~~
-~~- Triggered for intersection calculations in `SlopesEqual`, `IntersectPoint`, etc.~~
+### Resolved: js-clipper BigInteger overhead
+The original js-clipper library used a slow JSBN (JavaScript BigNumber) polyfill
+for 64-bit integer operations, triggered during intersection calculations.
 
-**Resolved**: Switched to js-angusj-clipper (WebAssembly) which provides:
+**Solution**: Switched to js-angusj-clipper (WebAssembly) which provides:
 - Native 64-bit integer operations without BigInt overhead
 - ~2.5-3x faster boolean operations for moderate-sized polygons
 - ~5x faster offset operations
 
+### Remaining bottlenecks
+- NFP calculation for complex concave polygons (geometry.ts `noFitPolygon`)
+- GA fitness evaluation requires full placement simulation
+- Worker communication overhead for small tasks
+
 ## Performance Results
 
 Stress test (142 parts, ~88/54 bin split):
-- **Before WASM**: ~6.3-6.8 seconds
-- **After WASM**: ~2.2-2.4 seconds (~2.8x faster)
+
+| Version | Time | Speedup |
+|---------|------|--------|
+| Original (js-clipper) | ~6.3-6.8s | baseline |
+| With WASM clipper | ~2.2-2.4s | **2.8x** |
+
 - Efficiency remains within 10% of baseline (~0.528)
 - All algorithmic correctness tests pass
 
@@ -78,7 +105,15 @@ import SvgNest, { initClipper } from 'svgnest-mjs';
 await initClipper();
 
 const nest = new SvgNest();
+const root = nest.parseSvg(svgString);
 // ... use normally
 ```
 
 Workers automatically initialize the WASM module on startup.
+
+## Future Optimization Ideas
+
+- Move NFP calculation (`noFitPolygon`) to WASM/Rust
+- Use SharedArrayBuffer for zero-copy worker communication
+- Implement incremental placement (don't re-place already-placed parts)
+- GPU-accelerated collision detection
