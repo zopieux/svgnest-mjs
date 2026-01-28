@@ -120,7 +120,7 @@ Workers automatically initialize the WASM module on startup.
 
 ## WASM Geometry Module Investigation
 
-### Findings
+### Phase 1: Individual Operations (Basic)
 
 We created a Rust WASM module (`wasm-geometry/`) to evaluate porting geometry operations:
 
@@ -131,30 +131,52 @@ We created a Rust WASM module (`wasm-geometry/`) to evaluate porting geometry op
 | rotate_polygon (100 vertices, 100k iter) | 233ms | 272ms | 0.86x |
 | batch_rotated_bounds (100 polys, 1k iter) | 22ms | 20ms | 1.09x |
 
+### Phase 2: Full Algorithm Port (Attempted)
+
+We attempted to port the entire nesting algorithm to WASM with statically-linked Clipper:
+
+**Approach 1: clipper2 crate (C++ wrapper)**
+- ❌ Failed: C++ Clipper2 cannot compile to WASM (missing `<cstdint>` header)
+- The clipper2c-sys crate requires a C++ compiler targeting WASM
+
+**Approach 2: i_overlay (pure Rust)**
+- ✅ Compiled successfully to WASM
+- Full nesting algorithm implemented in Rust
+- Stress test results (142 parts):
+  - NFP cache build: 2528ms
+  - 5 generations: 8862ms
+  - Total: 11393ms
+  - **0.19x slower than baseline** (vs 2.2s baseline)
+
+### Why Pure Rust WASM is Slower
+
+1. **Minkowski sum bottleneck**: The i_overlay library's polygon operations are slower than
+   the highly-optimized C++ Clipper2 that js-angusj-clipper wraps
+2. **No parallelization**: WASM doesn't support threads without SharedArrayBuffer
+3. **O(n²) NFP pairs**: 142 parts × 142 parts × 4 rotations × 4 rotations = 323,456 NFP pairs
+
 ### Key Insights
 
 1. **V8 JIT is excellent**: For simple operations, JavaScript with V8's JIT compiler matches or beats WASM
 2. **Boundary crossing overhead**: Each JS<->WASM call has overhead (~microseconds) that dominates for simple operations
 3. **Batch operations help**: When batching multiple operations into one WASM call, we start to see slight improvements
-4. **Clipper is already WASM**: The current `js-angusj-clipper` library already provides WASM-accelerated boolean operations
+4. **Clipper is already optimal**: The current `js-angusj-clipper` library already provides the fastest WASM-accelerated boolean operations available
 
-### When WASM Would Help
+### Conclusion
 
-WASM provides benefits when:
-- Doing complex algorithms entirely in WASM (no boundary crossing)
-- Operations V8 can't optimize well (e.g., SIMD, complex memory patterns)
-- Processing large amounts of data in a single call
+The current hybrid architecture (JS + WASM Clipper) is **optimal** for this workload:
+1. js-angusj-clipper provides fast Minkowski sum via battle-tested C++ Clipper2
+2. Web Workers provide parallelism for NFP calculation
+3. JS placement logic avoids WASM boundary crossing overhead
 
-### Current Architecture
+Further optimization opportunities:
+- GPU-accelerated collision detection (WebGL/WebGPU)
+- SharedArrayBuffer for true parallel WASM execution
+- Incremental placement (don't re-place already-placed parts)
 
-The current ~2.8x speedup comes from:
-1. WASM Clipper for Minkowski sum and boolean operations
-2. Optimized JS for geometry utilities and placement logic
-3. Worker parallelism for NFP calculation
+### WASM Module
 
-### Prepared WASM Module
-
-The `wasm-geometry/` module is built and ready for future use if we identify specific algorithms that would benefit:
-- Full NFP (No-Fit Polygon) calculation
-- Complex polygon operations that bypass the existing Clipper
-- Batch operations that reduce boundary crossings
+The `wasm-geometry/` module is available but **not recommended for production use**:
+- ~390KB WASM bundle
+- 5x slower than current implementation
+- May be useful for specific batch operations in the future

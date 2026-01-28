@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>SVGNest WASM Benchmark</title>
+    <style>
+        body { font-family: monospace; padding: 20px; }
+        #output { white-space: pre; background: #f0f0f0; padding: 10px; max-height: 600px; overflow-y: auto; }
+    </style>
+</head>
+<body>
+    <h1>SVGNest WASM Benchmark</h1>
+    <button id="run">Run Simple Test</button>
+    <button id="stress">Run Stress Test (142 parts)</button>
+    <div id="output"></div>
+    
+    <script type="module">
+        import init, { nest, Nester, init_panic_hook } from '../pkg/svgnest_wasm.js';
+        
+        const output = document.getElementById('output');
+        function log(msg) {
+            output.textContent += msg + '\n';
+            output.scrollTop = output.scrollHeight;
+            console.log(msg);
+        }
+        
+        function clear() {
+            output.textContent = '';
+        }
+        
+        // Simple test: 10 rectangles in a 100x100 bin
+        function createSimpleInput() {
+            const bin = {
+                points: [
+                    { X: 0, Y: 0 },
+                    { X: 100, Y: 0 },
+                    { X: 100, Y: 100 },
+                    { X: 0, Y: 100 }
+                ],
+                id: -1
+            };
+            
+            const parts = [];
+            for (let i = 0; i < 10; i++) {
+                parts.push({
+                    points: [
+                        { X: 0, Y: 0 },
+                        { X: 20, Y: 0 },
+                        { X: 20, Y: 20 },
+                        { X: 0, Y: 20 }
+                    ],
+                    id: i
+                });
+            }
+            
+            return {
+                bin,
+                parts,
+                config: {
+                    spacing: 0,
+                    rotations: 4,
+                    population_size: 10,
+                    mutation_rate: 10,
+                    use_holes: false,
+                    explore_concave: false
+                }
+            };
+        }
+        
+        // Create stress test input matching stress.svg
+        function createStressInput() {
+            const binWidth = 300.822;
+            const binHeight = 339.235;
+            
+            const bin = {
+                points: [
+                    { X: 0, Y: 0 },
+                    { X: binWidth, Y: 0 },
+                    { X: binWidth, Y: binHeight },
+                    { X: 0, Y: binHeight }
+                ],
+                id: -1
+            };
+            
+            // Generate 142 random-ish shapes
+            const parts = [];
+            const shapes = [
+                // Small rectangles
+                () => [
+                    { X: 0, Y: 0 }, { X: 30, Y: 0 }, { X: 30, Y: 18 }, { X: 0, Y: 18 }
+                ],
+                // Medium rectangles
+                () => [
+                    { X: 0, Y: 0 }, { X: 26, Y: 0 }, { X: 26, Y: 18 }, { X: 0, Y: 18 }
+                ],
+                // Tall rectangles
+                () => [
+                    { X: 0, Y: 0 }, { X: 17, Y: 0 }, { X: 17, Y: 40 }, { X: 0, Y: 40 }
+                ],
+                // Small squares
+                () => [
+                    { X: 0, Y: 0 }, { X: 17, Y: 0 }, { X: 17, Y: 17 }, { X: 0, Y: 17 }
+                ],
+                // Wide rectangles
+                () => [
+                    { X: 0, Y: 0 }, { X: 48, Y: 0 }, { X: 48, Y: 26 }, { X: 0, Y: 26 }
+                ],
+                // Triangles
+                () => [
+                    { X: 16, Y: 0 }, { X: 32, Y: 28 }, { X: 0, Y: 28 }
+                ],
+                // Hexagons
+                () => [
+                    { X: 7, Y: 0 }, { X: 0, Y: 9 }, { X: 3, Y: 17 },
+                    { X: 12, Y: 17 }, { X: 15, Y: 9 }, { X: 8, Y: 0 }
+                ],
+                // Irregular shapes (simplified)
+                () => [
+                    { X: 0, Y: 0 }, { X: 40, Y: 0 }, { X: 50, Y: 20 },
+                    { X: 35, Y: 35 }, { X: 10, Y: 30 }, { X: 0, Y: 15 }
+                ]
+            ];
+            
+            for (let i = 0; i < 142; i++) {
+                const shapeIdx = i % shapes.length;
+                const points = shapes[shapeIdx]();
+                parts.push({
+                    points,
+                    id: i
+                });
+            }
+            
+            return {
+                bin,
+                parts,
+                config: {
+                    spacing: 0,
+                    rotations: 4,
+                    population_size: 10,
+                    mutation_rate: 10,
+                    use_holes: false,
+                    explore_concave: false
+                }
+            };
+        }
+        
+        async function runSimpleTest() {
+            clear();
+            log('Initializing WASM...');
+            
+            await init();
+            init_panic_hook();
+            
+            log('Creating test input...');
+            const input = createSimpleInput();
+            
+            log('Running single-shot nest...');
+            const start = performance.now();
+            
+            try {
+                const result = nest(input);
+                const elapsed = performance.now() - start;
+                
+                log(`\nResult:`);
+                log(`  Fitness: ${result.fitness}`);
+                log(`  Bins: ${result.placements.length}`);
+                log(`  Unplaced: ${result.unplaced.length}`);
+                log(`  Time: ${elapsed.toFixed(2)}ms`);
+                
+                // Test iterative nester
+                log('\nTesting iterative Nester...');
+                const nester = new Nester();
+                nester.init(input);
+                
+                const start2 = performance.now();
+                for (let gen = 0; gen < 5; gen++) {
+                    const r = nester.step();
+                    log(`  Gen ${gen + 1}: fitness=${r.fitness.toFixed(4)}, bins=${r.placements.length}`);
+                }
+                const elapsed2 = performance.now() - start2;
+                log(`  Total time for 5 generations: ${elapsed2.toFixed(2)}ms`);
+                
+                const best = nester.get_best();
+                log(`\nBest result: fitness=${best.fitness.toFixed(4)}`);
+                
+            } catch (e) {
+                log(`Error: ${e}`);
+                console.error(e);
+            }
+        }
+        
+        async function runStressTest() {
+            clear();
+            log('=== STRESS TEST (142 parts) ===');
+            log('Baseline: 2.2s (JS with WASM clipper)');
+            log('');
+            log('Initializing WASM...');
+            
+            await init();
+            init_panic_hook();
+            
+            log('Creating stress test input (142 parts)...');
+            const input = createStressInput();
+            log(`Parts: ${input.parts.length}`);
+            log(`Bin: ${input.bin.points[1].X} x ${input.bin.points[2].Y}`);
+            
+            log('');
+            log('Running nesting...');
+            const start = performance.now();
+            
+            try {
+                // Use iterative approach
+                const nester = new Nester();
+                
+                const initStart = performance.now();
+                nester.init(input);
+                const initTime = performance.now() - initStart;
+                log(`  NFP cache build time: ${initTime.toFixed(2)}ms`);
+                
+                // Run a few generations
+                const genStart = performance.now();
+                for (let gen = 0; gen < 5; gen++) {
+                    const r = nester.step();
+                    log(`  Gen ${gen + 1}: fitness=${r.fitness.toFixed(4)}, bins=${r.placements.length}, placed=${input.parts.length - r.unplaced.length}`);
+                }
+                const genTime = performance.now() - genStart;
+                
+                const totalTime = performance.now() - start;
+                
+                const best = nester.get_best();
+                const placed = input.parts.length - best.unplaced.length;
+                
+                log('');
+                log('=== RESULTS ===');
+                log(`Total parts: ${input.parts.length}`);
+                log(`Parts placed: ${placed}`);
+                log(`Bins used: ${best.placements.length}`);
+                log(`Fitness: ${best.fitness.toFixed(4)}`);
+                log('');
+                log(`NFP cache time: ${initTime.toFixed(2)}ms`);
+                log(`5 generations time: ${genTime.toFixed(2)}ms`);
+                log(`Total time: ${totalTime.toFixed(2)}ms`);
+                log('');
+                log(`Baseline: 2200ms`);
+                log(`Speedup: ${(2200 / totalTime).toFixed(2)}x`);
+                
+            } catch (e) {
+                log(`Error: ${e}`);
+                console.error(e);
+            }
+        }
+        
+        document.getElementById('run').onclick = runSimpleTest;
+        document.getElementById('stress').onclick = runStressTest;
+    </script>
+</body>
+</html>
