@@ -117,3 +117,44 @@ Workers automatically initialize the WASM module on startup.
 - Use SharedArrayBuffer for zero-copy worker communication
 - Implement incremental placement (don't re-place already-placed parts)
 - GPU-accelerated collision detection
+
+## WASM Geometry Module Investigation
+
+### Findings
+
+We created a Rust WASM module (`wasm-geometry/`) to evaluate porting geometry operations:
+
+| Operation | JS Time | WASM Time | Ratio |
+|-----------|---------|-----------|-------|
+| polygon_area (100 vertices, 100k iter) | 32ms | 55ms | 0.58x |
+| point_in_polygon (100 vertices, 100k iter) | 84ms | 99ms | 0.85x |
+| rotate_polygon (100 vertices, 100k iter) | 233ms | 272ms | 0.86x |
+| batch_rotated_bounds (100 polys, 1k iter) | 22ms | 20ms | 1.09x |
+
+### Key Insights
+
+1. **V8 JIT is excellent**: For simple operations, JavaScript with V8's JIT compiler matches or beats WASM
+2. **Boundary crossing overhead**: Each JS<->WASM call has overhead (~microseconds) that dominates for simple operations
+3. **Batch operations help**: When batching multiple operations into one WASM call, we start to see slight improvements
+4. **Clipper is already WASM**: The current `js-angusj-clipper` library already provides WASM-accelerated boolean operations
+
+### When WASM Would Help
+
+WASM provides benefits when:
+- Doing complex algorithms entirely in WASM (no boundary crossing)
+- Operations V8 can't optimize well (e.g., SIMD, complex memory patterns)
+- Processing large amounts of data in a single call
+
+### Current Architecture
+
+The current ~2.8x speedup comes from:
+1. WASM Clipper for Minkowski sum and boolean operations
+2. Optimized JS for geometry utilities and placement logic
+3. Worker parallelism for NFP calculation
+
+### Prepared WASM Module
+
+The `wasm-geometry/` module is built and ready for future use if we identify specific algorithms that would benefit:
+- Full NFP (No-Fit Polygon) calculation
+- Complex polygon operations that bypass the existing Clipper
+- Batch operations that reduce boundary crossings
