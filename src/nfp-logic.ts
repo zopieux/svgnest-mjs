@@ -1,8 +1,6 @@
-import ClipperLib from 'js-clipper';
+import * as clipper from './util/clipper.js';
 import GeometryUtil from './util/geometry.js';
 import { Point, Polygon } from './types.js';
-
-
 
 function clonePolygon(polygon: Polygon): Polygon {
     const clone: Point[] = [];
@@ -52,14 +50,18 @@ const MINKOWSKI_SCALE = 1000000;
 
 function minkowskiDifference(A: Polygon, B: Polygon): Point[][] {
     const Ac = clonePolygon(A);
-    ClipperLib.JS.ScaleUpPath(Ac, MINKOWSKI_SCALE);
+    clipper.scaleUpPath(Ac, MINKOWSKI_SCALE);
     const Bc = clonePolygon(B);
-    ClipperLib.JS.ScaleUpPath(Bc, MINKOWSKI_SCALE);
+    clipper.scaleUpPath(Bc, MINKOWSKI_SCALE);
+    
+    // Negate B for Minkowski difference
     for (let i = 0; i < Bc.length; i++) {
         Bc[i].X *= -1;
         Bc[i].Y *= -1;
     }
-    const solution = ClipperLib.Clipper.MinkowskiSum(Ac, Bc, true);
+    
+    // Use Minkowski sum with negated B
+    const solution = clipper.minkowskiSum(Ac, Bc, true);
     let clipperNfp: Point[] = [];
 
     let largestArea: number | null = null;

@@ -1,4 +1,4 @@
-import ClipperLib from 'js-clipper';
+import * as clipper from './util/clipper.js';
 import GeometryUtil from './util/geometry.js';
 import { Point, Polygon, Config, Placement, Result } from './types.js';
 
@@ -174,10 +174,10 @@ export function placePaths({ binPolygon, paths, ids, rotations, config, nfpCache
       for (let j = 0; j < binNfp.length; j++) {
         clipperBinNfp[j] = clonePolygon(binNfp[j]);
       }
-      ClipperLib.JS.ScaleUpPaths(clipperBinNfp, config.clipperScale);
+      clipper.scaleUpPaths(clipperBinNfp, config.clipperScale);
 
-      let clipper = new ClipperLib.Clipper();
-      const combinedNfp = new ClipperLib.Paths();
+      const clipperInstance = new clipper.Clipper();
+      let combinedNfp: Point[][] = [];
 
       // Add all placed parts' NFPs
       for (let j = 0; j < placedLen; j++) {
@@ -199,37 +199,38 @@ export function placePaths({ binPolygon, paths, ids, rotations, config, nfpCache
             clone[m] = { X: nfpPart[m].X + px, Y: nfpPart[m].Y + py };
           }
 
-          ClipperLib.JS.ScaleUpPath(clone, config.clipperScale);
-          const cleaned = ClipperLib.Clipper.CleanPolygon(clone, cleanTolerance);
+          clipper.scaleUpPath(clone, config.clipperScale);
+          const cleaned = clipper.cleanPolygon(clone, cleanTolerance);
           if (cleaned && cleaned.length > 2) {
-            const area = Math.abs(ClipperLib.Clipper.Area(cleaned));
+            const area = Math.abs(clipper.area(cleaned));
             if (area > areaThreshold) {
-              clipper.AddPath(cleaned, ClipperLib.PolyType.ptSubject, true);
+              clipperInstance.addPath(cleaned, 'subject', true);
             }
           }
         }
       }
 
-      if (!clipper.Execute(ClipperLib.ClipType.ctUnion, combinedNfp, ClipperLib.PolyFillType.pftNonZero, ClipperLib.PolyFillType.pftNonZero)) {
+      combinedNfp = clipperInstance.execute(clipper.ClipType.Union, clipper.PolyFillType.NonZero) || [];
+      if (combinedNfp.length === 0) {
         continue;
       }
 
-      let finalNfp = new ClipperLib.Paths();
-      clipper = new ClipperLib.Clipper();
-
-      clipper.AddPaths(combinedNfp, ClipperLib.PolyType.ptClip, true);
-      clipper.AddPaths(clipperBinNfp, ClipperLib.PolyType.ptSubject, true);
-      if (!clipper.Execute(ClipperLib.ClipType.ctDifference, finalNfp, ClipperLib.PolyFillType.pftNonZero, ClipperLib.PolyFillType.pftNonZero)) {
+      const clipper2 = new clipper.Clipper();
+      clipper2.addPaths(combinedNfp, 'clip', true);
+      clipper2.addPaths(clipperBinNfp, 'subject', true);
+      let finalNfp = clipper2.execute(clipper.ClipType.Difference, clipper.PolyFillType.NonZero);
+      
+      if (!finalNfp || finalNfp.length === 0) {
         continue;
       }
 
-      finalNfp = ClipperLib.Clipper.CleanPolygons(finalNfp, cleanTolerance);
+      finalNfp = clipper.cleanPolygons(finalNfp, cleanTolerance);
 
       // Filter invalid polygons
       const validNfp: Point[][] = [];
       for (let j = 0; j < finalNfp.length; j++) {
         if (finalNfp[j].length >= 3) {
-          const area = Math.abs(ClipperLib.Clipper.Area(finalNfp[j]));
+          const area = Math.abs(clipper.area(finalNfp[j]));
           if (area >= areaThreshold) {
             validNfp.push(finalNfp[j]);
           }

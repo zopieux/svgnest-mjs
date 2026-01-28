@@ -6,7 +6,8 @@ function makeNfpKey(A: number, B: number, inside: boolean, Arotation: number, Br
   return `${A}|${B}|${inside ? 1 : 0}|${Arotation}|${Brotation}`;
 }
 import GeneticAlgorithm, { Individual } from './genetic-algorithm.js';
-import ClipperLib from 'js-clipper';
+import * as clipper from './util/clipper.js';
+import { initClipper } from './util/clipper.js';
 // @ts-ignore
 import SvgWorker from './util/worker.js?worker';
 import WebWorker from 'web-worker';
@@ -556,15 +557,15 @@ export class SvgNest {
     const p = this.svgToClipper(polygon);
 
     const miterLimit = 2;
-    const co = new ClipperLib.ClipperOffset(miterLimit, this.configData.curveTolerance * this.configData.clipperScale);
-    co.AddPath(p, ClipperLib.JoinType.jtRound, ClipperLib.EndType.etClosedPolygon);
+    const co = new clipper.ClipperOffset(miterLimit, this.configData.curveTolerance * this.configData.clipperScale);
+    co.addPath(p, clipper.JoinType.Round, clipper.EndType.ClosedPolygon);
 
-    const newpaths = new ClipperLib.Paths();
-    co.Execute(newpaths, offset * this.configData.clipperScale);
+    const newpaths: Point[][] = [];
+    co.execute(newpaths, offset * this.configData.clipperScale);
 
     const result: Polygon[] = [];
-    for (let i = 0; i < (newpaths as any).length; i++) {
-      result.push(this.clipperToSvg((newpaths as any)[i]));
+    for (let i = 0; i < newpaths.length; i++) {
+      result.push(this.clipperToSvg(newpaths[i]));
     }
 
     return result;
@@ -572,23 +573,23 @@ export class SvgNest {
 
   cleanPolygon(polygon: Polygon): Polygon | null {
     const p = this.svgToClipper(polygon);
-    const simple = ClipperLib.Clipper.SimplifyPolygon(p, ClipperLib.PolyFillType.pftNonZero);
+    const simple = clipper.simplifyPolygon(p, clipper.PolyFillType.NonZero);
 
     if (!simple || simple.length === 0) {
       return null;
     }
 
     let biggest = simple[0];
-    let biggestarea = Math.abs(ClipperLib.Clipper.Area(biggest));
+    let biggestarea = Math.abs(clipper.area(biggest));
     for (let i = 1; i < simple.length; i++) {
-      const area = Math.abs(ClipperLib.Clipper.Area(simple[i]));
+      const area = Math.abs(clipper.area(simple[i]));
       if (area > biggestarea) {
         biggest = simple[i];
         biggestarea = area;
       }
     }
 
-    const clean = ClipperLib.Clipper.CleanPolygon(biggest, this.configData.curveTolerance * this.configData.clipperScale);
+    const clean = clipper.cleanPolygon(biggest, this.configData.curveTolerance * this.configData.clipperScale);
 
     if (!clean || clean.length === 0) {
       return null;
@@ -597,18 +598,18 @@ export class SvgNest {
     return this.clipperToSvg(clean);
   }
 
-  svgToClipper(polygon: Polygon): any[] {
-    const clip = [];
+  svgToClipper(polygon: Polygon): Point[] {
+    const clip: Point[] = [];
     for (let i = 0; i < polygon.length; i++) {
       clip.push({ X: polygon[i].X, Y: polygon[i].Y });
     }
 
-    ClipperLib.JS.ScaleUpPath(clip, this.configData.clipperScale);
+    clipper.scaleUpPath(clip, this.configData.clipperScale);
 
     return clip;
   }
 
-  clipperToSvg(polygon: any[]): Polygon {
+  clipperToSvg(polygon: Point[]): Polygon {
     const normal = [] as unknown as Polygon;
 
     for (let i = 0; i < polygon.length; i++) {
@@ -690,4 +691,5 @@ export class SvgNest {
   }
 }
 
+export { initClipper };
 export default SvgNest;

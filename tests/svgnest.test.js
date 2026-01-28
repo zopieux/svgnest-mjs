@@ -1,5 +1,10 @@
-import { describe, it, expect } from 'vitest';
-import SvgNest from '../src/index.ts';
+import { describe, it, expect, beforeAll } from 'vitest';
+import SvgNest, { initClipper } from '../src/index.ts';
+
+// Initialize clipper WASM before tests
+beforeAll(async () => {
+  await initClipper();
+});
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';

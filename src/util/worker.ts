@@ -1,11 +1,30 @@
 import { placePaths } from '../placement-logic.js';
 import { calculateNFP } from '../nfp-logic.js';
+import { initClipper, isClipperReady } from './clipper.js';
+
+let clipperInitPromise: Promise<void> | null = null;
+
+async function ensureClipperReady(): Promise<void> {
+  if (isClipperReady()) return;
+  if (!clipperInitPromise) {
+    clipperInitPromise = initClipper().then(() => {});
+  }
+  return clipperInitPromise;
+}
 
 if (typeof self !== 'undefined') {
-  self.onmessage = function (e: MessageEvent) {
+  // Initialize clipper immediately when worker starts
+  ensureClipperReady().catch(err => {
+    console.error('Failed to initialize clipper:', err);
+  });
+
+  self.onmessage = async function (e: MessageEvent) {
     const { type, data, id } = e.data;
 
     try {
+      // Ensure clipper is ready before processing
+      await ensureClipperReady();
+
       let result;
       if (type === 'nfp') {
         result = calculateNFP(data);
