@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>SVGNest Benchmark - JS vs WASM Workers</title>
+    <style>
+        body {
+            font-family: system-ui, sans-serif;
+            max-width: 900px;
+            margin: 20px auto;
+            padding: 20px;
+        }
+        .result {
+            margin: 10px 0;
+            padding: 15px;
+            background: #f5f5f5;
+            border-radius: 8px;
+        }
+        .result h3 { margin-top: 0; }
+        button {
+            padding: 12px 24px;
+            font-size: 16px;
+            margin: 5px;
+            cursor: pointer;
+        }
+        button:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
+        }
+        #log {
+            font-family: monospace;
+            background: #1e1e1e;
+            color: #d4d4d4;
+            padding: 15px;
+            border-radius: 8px;
+            white-space: pre-wrap;
+            max-height: 400px;
+            overflow-y: auto;
+        }
+        .summary {
+            font-size: 1.2em;
+            font-weight: bold;
+            padding: 20px;
+            background: #e8f5e9;
+            border-radius: 8px;
+            margin-top: 20px;
+        }
+    </style>
+</head>
+<body>
+    <h1>SVGNest Benchmark</h1>
+    <p>Testing stress.svg (142 parts) with JS Workers vs WASM Workers</p>
+    
+    <div>
+        <button id="runJS" onclick="runBenchmark(false)">Run JS Workers</button>
+        <button id="runWASM" onclick="runBenchmark(true)">Run WASM Workers</button>
+        <button id="runBoth" onclick="runBothBenchmarks()">Run Both (Compare)</button>
+    </div>
+    
+    <div id="log">Ready. Click a button to start benchmark.</div>
+    
+    <div id="summary" class="summary" style="display:none"></div>
+    
+    <script type="module">
+        // Use source files directly with Vite
+        import SvgNest from '../src/svgnest.ts';
+        import { initClipper } from '../src/util/clipper.ts';
+        
+        const logEl = document.getElementById('log');
+        const summaryEl = document.getElementById('summary');
+        
+        function log(msg) {
+            logEl.textContent += msg + '\n';
+            logEl.scrollTop = logEl.scrollHeight;
+        }
+        
+        function clearLog() {
+            logEl.textContent = '';
+        }
+        
+        function setButtons(enabled) {
+            document.getElementById('runJS').disabled = !enabled;
+            document.getElementById('runWASM').disabled = !enabled;
+            document.getElementById('runBoth').disabled = !enabled;
+        }
+        
+        // Load stress.svg
+        const stressSvgResponse = await fetch('../tests/stress.svg');
+        const stressSvg = await stressSvgResponse.text();
+        
+        log('Initializing Clipper WASM...');
+        await initClipper();
+        log('Clipper ready!');
+        log('');
+        
+        const results = {};
+        
+        async function runBenchmark(useWasm) {
+            const label = useWasm ? 'WASM Workers' : 'JS Workers';
+            setButtons(false);
+            clearLog();
+            
+            log(`=== ${label} Benchmark ===`);
+            log('(142 parts, 4 rotations)');
+            log('');
+            
+            const nest = new SvgNest();
+            const root = nest.parseSvg(stressSvg);
+            nest.setBin(root.querySelector('#bin'));
+            
+            nest.config({
+                spacing: 0,
+                curveTolerance: 0.3,
+                rotations: 4,
+                populationSize: 10,
+                mutationRate: 10,
+                useHoles: false,
+                exploreConcave: false,
+                useWasm: useWasm
+            });
+
+            const startTime = performance.now();
+            let firstResultTime = null;
+            let iterations = 0;
+            
+            try {
+                const result = await new Promise((resolve, reject) => {
+                    const timeout = setTimeout(() => {
+                        nest.stop();
+                        reject(new Error('Timeout after 60s'));
+                    }, 60000);
+                    
+                    nest.start(
+                        (progress) => {
+                            // Progress callback
+                        },
+                        (svgList, efficiency, placedParts, totalParts) => {
+                            iterations++;
+                            if (svgList && !firstResultTime) {
+                                firstResultTime = performance.now();
+                            }
+                            if (svgList && placedParts === totalParts) {
+                                clearTimeout(timeout);
+                                nest.stop();
+                                resolve({ svgList, placedParts, totalParts, efficiency });
+                            }
+                        }
+                    );
+                });
+
+                const endTime = performance.now();
+                const totalTime = endTime - startTime;
+                const timeToFirstResult = firstResultTime ? firstResultTime - startTime : null;
+                
+                log(`Placed: ${result.placedParts}/${result.totalParts}`);
+                log(`Efficiency: ${(result.efficiency * 100).toFixed(2)}%`);
+                log(`Time to first result: ${timeToFirstResult?.toFixed(0)}ms`);
+                log(`Total time: ${totalTime.toFixed(0)}ms`);
+                log(`Iterations: ${iterations}`);
+                
+                results[label] = {
+                    totalTime,
+                    timeToFirstResult,
+                    efficiency: result.efficiency,
+                    iterations
+                };
+                
+                return results[label];
+            } catch (err) {
+                log(`Error: ${err.message}`);
+                return null;
+            } finally {
+                setButtons(true);
+            }
+        }
+        
+        async function runBothBenchmarks() {
+            setButtons(false);
+            summaryEl.style.display = 'none';
+            
+            // Run JS first
+            const jsResult = await runBenchmark(false);
+            
+            // Wait a bit
+            await new Promise(r => setTimeout(r, 500));
+            
+            // Run WASM
+            log('');
+            const wasmResult = await runBenchmark(true);
+            
+            // Show summary
+            if (jsResult && wasmResult) {
+                const speedup = jsResult.totalTime / wasmResult.totalTime;
+                summaryEl.innerHTML = `
+                    <h3>Summary</h3>
+                    <p>JS Workers: ${jsResult.totalTime.toFixed(0)}ms</p>
+                    <p>WASM Workers: ${wasmResult.totalTime.toFixed(0)}ms</p>
+                    <p><strong>Speedup: ${speedup.toFixed(2)}x</strong></p>
+                `;
+                summaryEl.style.display = 'block';
+            }
+            
+            setButtons(true);
+        }
+        
+        // Export to window for button onclick handlers
+        window.runBenchmark = runBenchmark;
+        window.runBothBenchmarks = runBothBenchmarks;
+    </script>
+</body>
+</html>

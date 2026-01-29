@@ -7,7 +7,7 @@
  * This provides ~6.9x faster NFP calculation per core compared to JS.
  */
 
-import { Point, Polygon } from './types.js';
+import type { Point, Polygon } from './types.js';
 
 // Dynamic import for the worker - works in both browser and Node.js
 // @ts-ignore

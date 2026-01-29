@@ -12,7 +12,22 @@ import { initClipper } from './util/clipper.js';
 import SvgWorker from './util/worker.js?worker';
 import WebWorker from 'web-worker';
 import { Point, Polygon, Config, Placement, Result } from './types.js';
-import { WasmWorkerPool } from './wasm-worker-pool.js';
+
+// Dynamic import for WASM worker pool (browser-only, uses Vite's ?worker syntax)
+type WasmWorkerPoolType = import('./wasm-worker-pool.js').WasmWorkerPool;
+let WasmWorkerPoolClass: (new (options?: any) => WasmWorkerPoolType) | null = null;
+
+async function loadWasmWorkerPool(): Promise<typeof WasmWorkerPoolClass> {
+  if (WasmWorkerPoolClass) return WasmWorkerPoolClass;
+  try {
+    const mod = await import('./wasm-worker-pool.js');
+    WasmWorkerPoolClass = mod.WasmWorkerPool;
+    return WasmWorkerPoolClass;
+  } catch (e) {
+    console.warn('WASM worker pool not available:', e);
+    return null;
+  }
+}
 
 const WorkerCtor = (typeof Worker !== 'undefined') ? Worker : WebWorker;
 
@@ -50,7 +65,7 @@ export class SvgNest {
   private progress = 0;
   
   private workers: WorkerWithStatus[] = [];
-  private wasmWorkerPool: WasmWorkerPool | null = null;
+  private wasmWorkerPool: WasmWorkerPoolType | null = null;
   private workerQueue: Record<string, (err: any, res: any) => void> = {};
   private activeTasks = 0;
   private pendingTasks: { type: string; data: any; id: string }[] = [];
@@ -246,19 +261,31 @@ export class SvgNest {
       this.workers.forEach(w => w.terminate());
       this.workers = [];
       
-      // If WASM is enabled, also initialize the WASM worker pool
+      // If WASM is enabled, also initialize the WASM worker pool (async)
       if (this.configData.useWasm) {
           if (this.wasmWorkerPool) {
               this.wasmWorkerPool.terminate();
+              this.wasmWorkerPool = null;
           }
-          this.wasmWorkerPool = new WasmWorkerPool({
-              wasmUrl: this.configData.wasmUrl ?? undefined,
-              workerUrl: this.configData.wasmWorkerUrl ?? undefined
-          });
-          // Initialize async - it will be ready by the time we need it
-          this.wasmWorkerPool.init().catch(err => {
-              console.error('Failed to initialize WASM worker pool:', err);
-              this.configData.useWasm = false; // Fall back to JS workers
+          // Load WASM worker pool dynamically (browser-only)
+          loadWasmWorkerPool().then(WasmWorkerPoolCtor => {
+              if (!WasmWorkerPoolCtor) {
+                  console.warn('WASM workers not available, falling back to JS workers');
+                  this.configData.useWasm = false;
+                  return;
+              }
+              this.wasmWorkerPool = new WasmWorkerPoolCtor({
+                  wasmUrl: this.configData.wasmUrl ?? undefined,
+                  workerUrl: this.configData.wasmWorkerUrl ?? undefined
+              });
+              // Initialize async - it will be ready by the time we need it
+              this.wasmWorkerPool.init().catch(err => {
+                  console.error('Failed to initialize WASM worker pool:', err);
+                  this.configData.useWasm = false; // Fall back to JS workers
+              });
+          }).catch(err => {
+              console.warn('WASM workers not available:', err);
+              this.configData.useWasm = false;
           });
       }
       
