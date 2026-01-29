@@ -9,12 +9,30 @@
 
 import type { Point, Polygon } from './types.js';
 
-// Dynamic import for the worker - works in both browser and Node.js
-// @ts-ignore
-import WasmNfpWorker from './wasm-nfp-worker.js?worker';
-import WebWorker from 'web-worker';
-
-const WorkerCtor = (typeof Worker !== 'undefined') ? Worker : WebWorker;
+// Worker URL detection - works in both Vite dev and production
+function getWorkerUrl(): string | URL {
+  // In Vite dev mode, use the source file
+  // In production, use the built worker file
+  try {
+    // @ts-ignore - Vite adds import.meta.env
+    const isDev = typeof import.meta !== 'undefined' && import.meta.env?.DEV;
+    // @ts-ignore
+    const baseUrl = typeof import.meta !== 'undefined' ? import.meta.url : undefined;
+    
+    if (isDev && baseUrl) {
+      // Vite dev mode - use source file
+      return new URL('./wasm-nfp-worker.ts', baseUrl);
+    }
+    if (baseUrl) {
+      // Production - use the built worker file relative to the main bundle
+      return new URL('./wasm-nfp-worker.js', baseUrl);
+    }
+  } catch (e) {
+    // Fallback for environments without import.meta
+  }
+  // Fallback - assume production path
+  return './wasm-nfp-worker.js';
+}
 
 interface NfpPairKey {
   A: number;
@@ -55,14 +73,14 @@ export class WasmWorkerPool {
   private pendingCallbacks: Map<string, (err: Error | null, results?: any) => void> = new Map();
   private numWorkers: number;
   private wasmUrl?: string;
-  private workerUrl?: string;
+  private workerUrl?: string | URL;
   private initPromise: Promise<void> | null = null;
 
   constructor(options?: { numWorkers?: number; wasmUrl?: string; workerUrl?: string }) {
     this.numWorkers = options?.numWorkers ?? 
       (typeof navigator !== 'undefined' ? navigator.hardwareConcurrency : 4);
     this.wasmUrl = options?.wasmUrl;
-    this.workerUrl = options?.workerUrl;
+    this.workerUrl = options?.workerUrl ?? getWorkerUrl();
   }
 
   /**
@@ -79,9 +97,15 @@ export class WasmWorkerPool {
     const initPromises: Promise<void>[] = [];
 
     for (let i = 0; i < this.numWorkers; i++) {
-      const worker = this.workerUrl 
-        ? new WorkerCtor(this.workerUrl, { type: 'module' }) as WorkerWithState
-        : new WasmNfpWorker() as WorkerWithState;
+      let worker: WorkerWithState;
+      
+      try {
+        // Create worker from URL
+        worker = new Worker(this.workerUrl!, { type: 'module' }) as WorkerWithState;
+      } catch (err) {
+        console.error('Failed to create WASM worker:', err);
+        throw err;
+      }
       
       worker.busy = false;
       worker.ready = false;
@@ -95,7 +119,12 @@ export class WasmWorkerPool {
       // Initialize the worker
       const initId = `init_${i}_${Date.now()}`;
       const initPromise = new Promise<void>((resolve, reject) => {
+        const timeout = setTimeout(() => {
+          reject(new Error('Worker initialization timed out'));
+        }, 30000);
+        
         this.pendingCallbacks.set(initId, (err, _result) => {
+          clearTimeout(timeout);
           if (err) {
             reject(err);
           } else {

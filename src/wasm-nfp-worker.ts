@@ -10,8 +10,7 @@
  *   - Receive message: { id: string, results: NfpBatchResult[] } | { id: string, error: string }
  */
 
-import init, { calculate_nfp_batch_wasm, init_panic_hook } from '../wasm-geometry/pkg/svgnest_wasm.js';
-
+let wasmModule: any = null;
 let wasmReady = false;
 let initPromise: Promise<void> | null = null;
 
@@ -20,12 +19,28 @@ interface Point {
   Y: number;
 }
 
-// Input and output use same format: { X, Y } for points
-// The WASM serde is configured to use X/Y uppercase
-
 interface NfpResult {
   key: string;
   nfp: Point[][] | null;
+}
+
+// Detect the WASM module URL based on environment
+function getDefaultWasmUrl(): string {
+  // In production, the WASM is in ./wasm/ relative to the worker
+  // In dev mode with Vite, it's at the wasm-geometry/pkg path
+  try {
+    // @ts-ignore - import.meta.url is available in workers
+    const workerUrl = new URL(import.meta.url);
+    if (workerUrl.pathname.includes('/src/')) {
+      // Dev mode - source file location
+      return new URL('../wasm-geometry/pkg/svgnest_wasm.js', import.meta.url).href;
+    }
+    // Production - built worker location
+    return new URL('./wasm/svgnest_wasm.js', import.meta.url).href;
+  } catch {
+    // Fallback
+    return './wasm/svgnest_wasm.js';
+  }
 }
 
 async function initWasm(wasmUrl?: string): Promise<void> {
@@ -34,15 +49,25 @@ async function initWasm(wasmUrl?: string): Promise<void> {
   
   initPromise = (async () => {
     try {
-      if (wasmUrl) {
-        await init(wasmUrl);
-      } else {
-        await init();
+      const moduleUrl = wasmUrl || getDefaultWasmUrl();
+      console.log('[WASM Worker] Loading WASM from:', moduleUrl);
+      
+      // Dynamic import of the WASM JS wrapper
+      wasmModule = await import(/* @vite-ignore */ moduleUrl);
+      
+      // Initialize the WASM module
+      // The init function may need the .wasm file URL
+      const wasmBinaryUrl = moduleUrl.replace('svgnest_wasm.js', 'svgnest_wasm_bg.wasm');
+      await wasmModule.default(wasmBinaryUrl);
+      
+      if (wasmModule.init_panic_hook) {
+        wasmModule.init_panic_hook();
       }
-      init_panic_hook();
+      
       wasmReady = true;
+      console.log('[WASM Worker] WASM initialized successfully');
     } catch (err) {
-      console.error('Failed to initialize WASM:', err);
+      console.error('[WASM Worker] Failed to initialize WASM:', err);
       throw err;
     }
   })();
@@ -50,7 +75,7 @@ async function initWasm(wasmUrl?: string): Promise<void> {
   return initPromise;
 }
 
-if (typeof self !== 'undefined') {
+if (typeof self !== 'undefined' && typeof self.postMessage === 'function') {
   self.onmessage = async function(e: MessageEvent) {
     const { type, id, data } = e.data;
     
@@ -62,28 +87,27 @@ if (typeof self !== 'undefined') {
       }
       
       // Ensure WASM is initialized
-      await initWasm();
+      await initWasm(data?.wasmUrl);
       
       if (type === 'batch') {
         const { pairs, exploreConcave } = data;
         
+        if (!wasmModule?.calculate_nfp_batch_wasm) {
+          throw new Error('WASM module not properly loaded');
+        }
+        
         // Call WASM batch function directly - serde handles the X/Y format
-        const results: NfpResult[] = calculate_nfp_batch_wasm(pairs, exploreConcave);
+        const results: NfpResult[] = wasmModule.calculate_nfp_batch_wasm(pairs, exploreConcave);
         
         self.postMessage({ id, results });
       } else {
         throw new Error(`Unknown message type: ${type}`);
       }
     } catch (err: any) {
-      console.error('WASM worker error:', err);
+      console.error('[WASM Worker] Error:', err);
       self.postMessage({ id, error: err.message || String(err) });
     }
   };
   
-  // Auto-initialize WASM when worker starts
-  initWasm().catch(err => {
-    console.error('Auto-init WASM failed:', err);
-  });
+  console.log('[WASM Worker] Worker started');
 }
-
-export { initWasm };
