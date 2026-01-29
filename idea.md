@@ -9,9 +9,9 @@ Benchmarks show:
 
 The JS multi-worker implementation wins (2.4s vs 16s single-threaded Rust) because it parallelizes NFP cache building across 8 workers.
 
-## Fix 1: Use Bulk Boolean API
+## ✅ Fix 1: Use Bulk Boolean API (IMPLEMENTED)
 
-Current Rust placement does O(n²) pairwise unions:
+Old Rust placement did O(n²) pairwise unions:
 ```rust
 let mut result = polygons[0].clone();
 for poly in polygons.iter().skip(1) {
@@ -19,47 +19,41 @@ for poly in polygons.iter().skip(1) {
 }
 ```
 
-Fix: Use `FloatOverlay` to batch all polygons:
+**Fixed in `placement.rs`**: Now uses `FloatOverlay::with_subj(&polygons)` to batch all polygons:
 ```rust
-use i_overlay::float::overlay::FloatOverlay;
-
-let overlay = FloatOverlay::with_subj(&polygons);  // Add all at once
+let overlay = FloatOverlay::with_subj(polygons);
 let result = overlay.overlay(OverlayRule::Union, FillRule::NonZero);
 ```
 
 This matches how Clipper2 works in JS - one union operation on all inputs.
 
-## Fix 2: WASM Worker Parallelism
+## ✅ Fix 2: WASM Worker Parallelism (IMPLEMENTED)
 
 NFP cache has 323K independent calculations - embarrassingly parallel.
 
-Approach: Spawn multiple WASM instances in Web Workers.
+**Implementation:**
+1. Added `calculate_nfp_batch_wasm()` export in `lib.rs`
+2. Created `wasm-nfp-worker.ts` - loads WASM and processes batch messages
+3. Created `WasmWorkerPool` class - manages N workers for parallel NFP calculation
+4. Updated `svgnest.ts` to use WASM workers when `useWasm: true`
 
+Usage:
 ```javascript
-// Main thread
-const workers = Array(navigator.hardwareConcurrency)
-  .fill(null)
-  .map(() => new Worker('nfp-worker.js'));
+import SvgNest, { initClipper } from 'svgnest-mjs';
 
-// Distribute NFP pairs across workers
-const chunks = chunkArray(nfpPairs, workers.length);
-const results = await Promise.all(
-  workers.map((w, i) => w.postMessage(chunks[i]))
-);
+await initClipper();
+
+const nest = new SvgNest();
+nest.config({
+  spacing: 10,
+  rotations: 4,
+  useWasm: true  // Enable WASM NFP workers!
+});
+
+nest.start(progressCallback, displayCallback);
 ```
 
-```javascript
-// nfp-worker.js
-import init, { calculate_nfp_batch } from './svgnest_wasm.js';
-await init();
-
-self.onmessage = ({ data: pairs }) => {
-  const results = calculate_nfp_batch(pairs);  // Process batch in Rust
-  self.postMessage(results);
-};
-```
-
-Key insight: Each worker loads its own WASM instance. No SharedArrayBuffer needed for this pattern.
+**Key insight**: Each worker loads its own WASM instance. No SharedArrayBuffer needed.
 
 ## Expected Gains
 
@@ -71,12 +65,32 @@ Key insight: Each worker loads its own WASM instance. No SharedArrayBuffer neede
 
 The 6.9x NFP speedup + 8x parallelism = potential **~3-5x faster** than current JS.
 
-## Implementation Steps
+## Files Changed
 
-1. Fix `placement.rs` to use `FloatOverlay::with_subj()` bulk API
-2. Add `calculate_nfp_batch(pairs: Vec<NfpPair>) -> Vec<Nfp>` export
-3. Create JS worker wrapper that loads WASM and processes batches
-4. Update main thread to distribute work and collect results
+### Rust (wasm-geometry/src/)
+- `placement.rs` - Changed to use bulk FloatOverlay API
+- `nfp.rs` - Added `NfpPair`, `NfpBatchResult`, `calculate_nfp_batch()`
+- `lib.rs` - Added WASM exports for batch NFP calculation
+
+### TypeScript (src/)
+- `types.ts` - Added `useWasm`, `wasmUrl`, `wasmWorkerUrl` config options
+- `wasm-nfp-worker.ts` - NEW: Web Worker that loads WASM for NFP calculation
+- `wasm-worker-pool.ts` - NEW: Manages pool of WASM workers for parallelism
+- `svgnest.ts` - Integrated WASM worker pool, added initialization logic
+- `index.ts` - Exported WasmWorkerPool
+
+### Build Outputs
+- `dist/wasm/` - Contains built WASM package (svgnest_wasm.js, svgnest_wasm_bg.wasm)
+
+## Testing
+
+```bash
+# Run basic tests
+npm test
+
+# Run NFP benchmark
+node benchmarks/nfp-benchmark.js
+```
 
 ## Alternative: clipper2-wasm
 

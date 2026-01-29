@@ -19,6 +19,41 @@ pub fn init_panic_hook() {
     console_error_panic_hook::set_once();
 }
 
+// WASM exports for batch NFP calculation (used by parallel workers)
+
+/// Calculate NFPs for a batch of polygon pairs
+/// Input: Array of {a: Point[], b: Point[], inside: boolean, key: string}
+/// Output: Array of {key: string, nfp: Point[][] | null}
+#[wasm_bindgen]
+pub fn calculate_nfp_batch_wasm(pairs_js: JsValue, explore_concave: bool) -> Result<JsValue, JsValue> {
+    let pairs: Vec<nfp::NfpPair> = serde_wasm_bindgen::from_value(pairs_js)
+        .map_err(|e| JsValue::from_str(&format!("Failed to parse pairs: {}", e)))?;
+    
+    let results = nfp::calculate_nfp_batch(&pairs, explore_concave);
+    
+    serde_wasm_bindgen::to_value(&results)
+        .map_err(|e| JsValue::from_str(&format!("Failed to serialize results: {}", e)))
+}
+
+/// Calculate a single NFP pair
+#[wasm_bindgen]
+pub fn calculate_nfp_single_wasm(
+    a_js: JsValue,
+    b_js: JsValue,
+    inside: bool,
+    explore_concave: bool,
+) -> Result<JsValue, JsValue> {
+    let a: Vec<Point> = serde_wasm_bindgen::from_value(a_js)
+        .map_err(|e| JsValue::from_str(&format!("Failed to parse polygon A: {}", e)))?;
+    let b: Vec<Point> = serde_wasm_bindgen::from_value(b_js)
+        .map_err(|e| JsValue::from_str(&format!("Failed to parse polygon B: {}", e)))?;
+    
+    let result = nfp::calculate_nfp(&a, &b, inside, explore_concave);
+    
+    serde_wasm_bindgen::to_value(&result)
+        .map_err(|e| JsValue::from_str(&format!("Failed to serialize result: {}", e)))
+}
+
 /// Point type for JS interop
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Point {

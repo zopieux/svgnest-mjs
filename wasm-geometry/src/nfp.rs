@@ -273,3 +273,35 @@ pub fn build_nfp_cache(
     
     cache
 }
+
+/// Pair of polygons for batch NFP calculation
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NfpPair {
+    pub a: Vec<Point>,
+    pub b: Vec<Point>,
+    pub inside: bool,
+    pub key: String,
+}
+
+/// Result of batch NFP calculation
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NfpBatchResult {
+    pub key: String,
+    pub nfp: Option<Vec<Vec<Point>>>,
+}
+
+use serde::{Deserialize, Serialize};
+
+/// Calculate NFPs for a batch of pairs - for use in parallel workers
+pub fn calculate_nfp_batch(pairs: &[NfpPair], explore_concave: bool) -> Vec<NfpBatchResult> {
+    pairs
+        .iter()
+        .map(|pair| {
+            let nfp = calculate_nfp(&pair.a, &pair.b, pair.inside, explore_concave);
+            NfpBatchResult {
+                key: pair.key.clone(),
+                nfp,
+            }
+        })
+        .collect()
+}

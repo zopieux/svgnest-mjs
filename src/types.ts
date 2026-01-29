@@ -26,6 +26,12 @@ export interface Config {
   useHoles: boolean;
   exploreConcave: boolean;
   workerUrl: string | null;
+  /** Use WASM-based NFP workers (faster, requires wasm-geometry package) */
+  useWasm: boolean;
+  /** URL to WASM file (optional, auto-detected if not provided) */
+  wasmUrl: string | null;
+  /** URL to WASM NFP worker file (optional) */
+  wasmWorkerUrl: string | null;
 }
 
 export interface Placement {

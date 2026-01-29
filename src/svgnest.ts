@@ -12,6 +12,7 @@ import { initClipper } from './util/clipper.js';
 import SvgWorker from './util/worker.js?worker';
 import WebWorker from 'web-worker';
 import { Point, Polygon, Config, Placement, Result } from './types.js';
+import { WasmWorkerPool } from './wasm-worker-pool.js';
 
 const WorkerCtor = (typeof Worker !== 'undefined') ? Worker : WebWorker;
 
@@ -36,7 +37,10 @@ export class SvgNest {
     mutationRate: 10,
     useHoles: false,
     exploreConcave: false,
-    workerUrl: null
+    workerUrl: null,
+    useWasm: false,
+    wasmUrl: null,
+    wasmWorkerUrl: null
   };
 
   private working = false;
@@ -46,6 +50,7 @@ export class SvgNest {
   private progress = 0;
   
   private workers: WorkerWithStatus[] = [];
+  private wasmWorkerPool: WasmWorkerPool | null = null;
   private workerQueue: Record<string, (err: any, res: any) => void> = {};
   private activeTasks = 0;
   private pendingTasks: { type: string; data: any; id: string }[] = [];
@@ -126,6 +131,18 @@ export class SvgNest {
     
     if (c.workerUrl !== undefined) {
         this.configData.workerUrl = c.workerUrl;
+    }
+    
+    if (c.useWasm !== undefined) {
+        this.configData.useWasm = c.useWasm;
+    }
+    
+    if (c.wasmUrl !== undefined) {
+        this.configData.wasmUrl = c.wasmUrl;
+    }
+    
+    if (c.wasmWorkerUrl !== undefined) {
+        this.configData.wasmWorkerUrl = c.wasmWorkerUrl;
     }
 
     SvgParser.config({ tolerance: this.configData.curveTolerance });
@@ -228,6 +245,22 @@ export class SvgNest {
   initWorkers(): void {
       this.workers.forEach(w => w.terminate());
       this.workers = [];
+      
+      // If WASM is enabled, also initialize the WASM worker pool
+      if (this.configData.useWasm) {
+          if (this.wasmWorkerPool) {
+              this.wasmWorkerPool.terminate();
+          }
+          this.wasmWorkerPool = new WasmWorkerPool({
+              wasmUrl: this.configData.wasmUrl ?? undefined,
+              workerUrl: this.configData.wasmWorkerUrl ?? undefined
+          });
+          // Initialize async - it will be ready by the time we need it
+          this.wasmWorkerPool.init().catch(err => {
+              console.error('Failed to initialize WASM worker pool:', err);
+              this.configData.useWasm = false; // Fall back to JS workers
+          });
+      }
       
       const concurrency = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) ? navigator.hardwareConcurrency : 4;
       
@@ -401,10 +434,15 @@ export class SvgNest {
 
     this.nfpCache = newCache;
 
-    this.runParallelMap(nfpPairs, 'nfp', {
-        searchEdges: config.exploreConcave,
-        useHoles: config.useHoles
-    }).then((generatedNfp) => {
+    // Use WASM worker pool if enabled, otherwise use JS workers
+    const nfpPromise = this.configData.useWasm && this.wasmWorkerPool
+        ? this.wasmWorkerPool.calculateNfpBatch(nfpPairs, config.exploreConcave)
+        : this.runParallelMap(nfpPairs, 'nfp', {
+            searchEdges: config.exploreConcave,
+            useHoles: config.useHoles
+          });
+
+    nfpPromise.then((generatedNfp) => {
         if (generatedNfp) {
           for (let i = 0; i < generatedNfp.length; i++) {
             const Nfp = generatedNfp[i];
@@ -687,6 +725,10 @@ export class SvgNest {
     this.working = false;
     if (this.workerTimer) {
       clearInterval(this.workerTimer);
+    }
+    if (this.wasmWorkerPool) {
+      this.wasmWorkerPool.terminate();
+      this.wasmWorkerPool = null;
     }
   }
 }

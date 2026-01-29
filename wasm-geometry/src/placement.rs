@@ -5,7 +5,7 @@ use crate::nfp::{NfpCache, NfpKey};
 use crate::{NestResult, Placement, Point, Polygon};
 use i_overlay::core::fill_rule::FillRule;
 use i_overlay::core::overlay_rule::OverlayRule;
-use i_overlay::float::single::SingleFloatOverlay;
+use i_overlay::float::overlay::FloatOverlay;
 
 /// Convert our points to i_overlay format
 fn to_overlay_contour(points: &[Point]) -> Vec<[f64; 2]> {
@@ -15,6 +15,33 @@ fn to_overlay_contour(points: &[Point]) -> Vec<[f64; 2]> {
 /// Convert i_overlay format back to our points
 fn from_overlay_contour(contour: &[[f64; 2]]) -> Vec<Point> {
     contour.iter().map(|p| Point::new(p[0], p[1])).collect()
+}
+
+/// Perform bulk union of multiple polygons using FloatOverlay
+/// This is much faster than iterative pairwise unions
+fn bulk_union(polygons: &[Vec<[f64; 2]>]) -> Vec<Vec<[f64; 2]>> {
+    if polygons.is_empty() {
+        return vec![];
+    }
+    if polygons.len() == 1 {
+        return vec![polygons[0].clone()];
+    }
+    
+    // Use FloatOverlay::with_subj to add all polygons as subject
+    // Then use overlay with Union rule and no clip (self-union)
+    let overlay = FloatOverlay::with_subj(polygons);
+    let result = overlay.overlay(OverlayRule::Union, FillRule::NonZero);
+    
+    // Flatten shapes to contours
+    let mut contours = Vec::new();
+    for shape in result {
+        for contour in shape {
+            if contour.len() >= 3 {
+                contours.push(contour);
+            }
+        }
+    }
+    contours
 }
 
 /// Place parts using NFP cache
@@ -200,7 +227,7 @@ fn find_position(
         return None;
     }
     
-    // Convert bin NFP to overlay format (subject)
+    // Convert bin NFP to overlay format
     let bin_contours: Vec<Vec<[f64; 2]>> = bin_nfp
         .iter()
         .map(|n| to_overlay_contour(n))
@@ -210,26 +237,17 @@ fn find_position(
         return None;
     }
     
-    // Union all combined NFPs first, then difference with bin NFP
-    // For simplicity, union them iteratively
-    let mut union_result = combined_nfps[0].clone();
-    for nfp in combined_nfps.iter().skip(1) {
-        let result = union_result.overlay(
-            nfp,
-            OverlayRule::Union,
-            FillRule::NonZero,
-        );
-        if !result.is_empty() && !result[0].is_empty() {
-            union_result = result[0][0].clone();
-        }
+    // Use bulk union for all NFPs at once - this is much faster!
+    let unioned_nfps = bulk_union(&combined_nfps);
+    
+    if unioned_nfps.is_empty() {
+        return None;
     }
     
     // Difference: bin_nfp - union_result
-    let final_nfp = bin_contours[0].overlay(
-        &union_result,
-        OverlayRule::Difference,
-        FillRule::NonZero,
-    );
+    // Use FloatOverlay with subject = bin, clip = unioned NFPs
+    let overlay = FloatOverlay::with_subj_and_clip(&bin_contours, &unioned_nfps);
+    let final_nfp = overlay.overlay(OverlayRule::Difference, FillRule::NonZero);
     
     if final_nfp.is_empty() {
         return None;
