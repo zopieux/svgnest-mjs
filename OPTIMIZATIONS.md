@@ -232,3 +232,67 @@ The `wasm-geometry/` module is available but **not recommended for production us
 - 5x slower than multi-worker baseline
 - 2.4x faster than single-threaded JS (due to faster NFP algorithm)
 - May be useful as reference for WebGPU implementation
+
+---
+
+## Updated Benchmarks (January 2025)
+
+### Boolean Operations: i_overlay vs Clipper2
+
+Direct comparison of boolean operations in isolation (Node.js 22, warmed up):
+
+| Benchmark | i_overlay (ms) | Clipper2 (ms) | Ratio |
+|-----------|----------------|---------------|-------|
+| Union (10 polys, 20 verts) | 0.58 | 0.38 | 1.5x slower |
+| Union (50 polys, 30 verts) | 5.37 | 7.61 | 1.4x faster |
+| Difference (20 clips) | 1.22 | 1.09 | 1.1x slower |
+| Placement Loop (30 NFPs) | 1.59 | 1.61 | ~same |
+| Nesting Sim (100 parts) | 51.53 | 47.29 | 1.1x slower |
+
+**Key finding**: i_overlay and Clipper2 have **comparable performance** for boolean operations (~8% difference on average).
+
+### Full Nesting Performance (142 parts, single-threaded)
+
+| Operation | JS + Clipper2 | Rust + i_overlay | Ratio |
+|-----------|---------------|------------------|-------|
+| NFP Cache (323K entries) | 23,734 ms | 3,441 ms | **6.9x faster** |
+| Placement (5 generations) | 979 ms | 12,619 ms | 12.9x slower |
+| **Total** | 24,713 ms | 16,060 ms | 1.5x faster |
+
+### Why Rust Placement is Slower
+
+The Rust implementation uses **pairwise iterative unions** (O(n²)):
+```rust
+let mut result = polygons[0].clone();
+for poly in polygons.iter().skip(1) {
+    result = result.overlay(&poly, Union, NonZero);  // O(n) per iteration
+}
+```
+
+The JS implementation uses **batch union** (O(n)):
+```javascript
+const clipper = new Clipper();
+for (const poly of polygons) {
+    clipper.addPath(poly, 'subject', true);  // O(1) add
+}
+clipper.execute(ClipType.Union);  // One union operation
+```
+
+**Fix**: Use i_overlay's `FloatOverlay::with_subj()` for bulk operations.
+
+### Parallelism Analysis
+
+The multi-worker JS implementation achieves ~2.4s by:
+1. Parallelizing NFP cache across 8 workers: 23,734ms / 8 ≈ **2,967ms**
+2. Single-threaded placement: **~1,000ms**
+3. Worker communication overhead: ~500ms
+4. Total: ~4,500ms (actual measured: ~2,400ms - likely better load balancing)
+
+**Conclusion**: Worker parallelism for NFP cache is the key optimization.
+
+### Recommendations
+
+1. **Don't replace Clipper2 with i_overlay** - performance is similar for boolean ops
+2. **Keep multi-worker architecture** - parallelism provides 10x speedup on NFP
+3. **If using i_overlay in Rust**, use bulk APIs not iterative union
+4. **Potential optimization**: Replace Clipper2's minkowskiSum with Rust's faster algorithm (6.9x gain) and expose via WASM

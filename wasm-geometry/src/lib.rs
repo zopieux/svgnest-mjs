@@ -5,11 +5,13 @@ mod geometry;
 mod nfp;
 mod placement;
 mod genetic;
+mod bench;
 
 pub use geometry::*;
 pub use nfp::*;
 pub use placement::*;
 pub use genetic::*;
+pub use bench::*;
 
 #[wasm_bindgen]
 pub fn init_panic_hook() {
