@@ -148,35 +148,87 @@ We attempted to port the entire nesting algorithm to WASM with statically-linked
   - Total: 11393ms
   - **0.19x slower than baseline** (vs 2.2s baseline)
 
-### Why Pure Rust WASM is Slower
+### Detailed Comparison: Single-Threaded Performance
 
-1. **Minkowski sum bottleneck**: The i_overlay library's polygon operations are slower than
-   the highly-optimized C++ Clipper2 that js-angusj-clipper wraps
-2. **No parallelization**: WASM doesn't support threads without SharedArrayBuffer
-3. **O(n²) NFP pairs**: 142 parts × 142 parts × 4 rotations × 4 rotations = 323,456 NFP pairs
+To isolate algorithmic performance from parallelism, we benchmarked single-threaded execution:
+
+```
+Benchmark: stress.svg (142 parts, 4 rotations each)
+NFP cache size: 323,192 pairs
+```
+
+| Implementation               | NFP Cache  | Placement (5 gen) | Total    |
+|------------------------------|------------|-------------------|----------|
+| Multi-worker JS+WASM Clipper | ~1.5s      | ~0.9s             | **2.4s** |
+| Single-thread JS+WASM Clipper| 25.3s      | 2.1s              | 27.4s    |
+| Single-thread Rust+i_overlay | 2.5s       | 8.9s              | 11.4s    |
+
+### Why Pure Rust WASM is Slower (Corrected Analysis)
+
+**Surprise finding**: Rust NFP calculation is actually 10x *faster* than JS (2.5s vs 25.3s)!
+
+The Rust implementation uses a simple O(n log n) edge-merging Minkowski sum algorithm that works
+well for convex and near-convex polygons. The JS version calls Clipper2's robust minkowskiSum
+which handles arbitrary concave polygons but is slower.
+
+**The real bottleneck is placement**:
+- Rust placement: 8.9s (uses i_overlay for boolean ops)
+- JS placement: 2.1s (uses Clipper2 for boolean ops)
+
+The i_overlay library uses floating-point coordinates, while Clipper2 uses integer arithmetic
+with scaling. Integer operations are faster for boolean operations.
+
+**Why multi-worker is so fast**:
+- 11x speedup from parallelizing NFP cache across ~8 CPU cores
+- NFP computation is embarrassingly parallel (each pair is independent)
+- Worker overhead is amortized over 323K NFP calculations
 
 ### Key Insights
 
-1. **V8 JIT is excellent**: For simple operations, JavaScript with V8's JIT compiler matches or beats WASM
-2. **Boundary crossing overhead**: Each JS<->WASM call has overhead (~microseconds) that dominates for simple operations
-3. **Batch operations help**: When batching multiple operations into one WASM call, we start to see slight improvements
-4. **Clipper is already optimal**: The current `js-angusj-clipper` library already provides the fastest WASM-accelerated boolean operations available
+1. **Parallelism dominates**: The 11x multi-worker speedup dwarfs any single-threaded optimization
+2. **NFP is the bottleneck**: 93% of single-threaded time is NFP cache building
+3. **Clipper2 integer math wins for boolean ops**: Despite Rust being faster for NFP,
+   Clipper2's integer-based boolean operations beat i_overlay's float-based ones
+4. **Simple algorithms can win**: Rust's convex Minkowski sum beats Clipper2's general algorithm
 
 ### Conclusion
 
-The current hybrid architecture (JS + WASM Clipper) is **optimal** for this workload:
-1. js-angusj-clipper provides fast Minkowski sum via battle-tested C++ Clipper2
-2. Web Workers provide parallelism for NFP calculation
-3. JS placement logic avoids WASM boundary crossing overhead
+The current hybrid architecture (JS + WASM Clipper + Workers) is **optimal** for this workload:
+1. Web Workers provide 11x parallelism for NFP calculation
+2. js-angusj-clipper provides fast boolean operations via Clipper2
+3. JS orchestration avoids WASM boundary crossing overhead
 
-Further optimization opportunities:
-- GPU-accelerated collision detection (WebGL/WebGPU)
+**Potential improvements**:
+- Replace Clipper2 minkowskiSum with simple edge-merge for convex polygons (like Rust does)
 - SharedArrayBuffer for true parallel WASM execution
-- Incremental placement (don't re-place already-placed parts)
+- WebGPU for NFP cache computation (see below)
+
+### WebGPU Acceleration Analysis
+
+The algorithm has varying degrees of parallelism:
+
+| Phase | Parallelism | WebGPU Potential |
+|-------|-------------|------------------|
+| NFP cache building | Embarrassingly parallel (323K independent ops) | **HIGH** |
+| Position search | Parallel within iteration | Medium |
+| Placement per part | Sequential (depends on previous) | Low |
+| Boolean operations | Sequential | None |
+
+**Recommended approach**:
+- Move NFP cache building to WebGPU compute shaders
+- Implement Minkowski sum in WGSL (edge-merge algorithm)
+- Keep placement on CPU with WASM Clipper
+- Expected improvement: Could reduce NFP time from ~1.5s to <100ms
+
+**Challenges**:
+- Variable-length polygon output requires careful buffer management
+- GPU→CPU sync overhead (~1ms) is acceptable for batch NFP computation
+- WGSL lacks some math functions, requires manual implementation
 
 ### WASM Module
 
 The `wasm-geometry/` module is available but **not recommended for production use**:
 - ~390KB WASM bundle
-- 5x slower than current implementation
-- May be useful for specific batch operations in the future
+- 5x slower than multi-worker baseline
+- 2.4x faster than single-threaded JS (due to faster NFP algorithm)
+- May be useful as reference for WebGPU implementation
