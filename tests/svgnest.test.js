@@ -216,6 +216,52 @@ describe('Core Algorithm', () => {
     expect(result.efficiency).toBeLessThan(0.062 * 1.05);
     expect(result.svgList[0].children.length).toBe(7); // 6 parts + 1 bin rect
   });
+
+  it('should place small parts inside holes when useHoles is true', async () => {
+    const svg = `
+      <svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg">
+        <rect id="bin" x="0" y="0" width="100" height="100" fill="none" stroke="black" />
+        <polygon points="0,0 80,0 80,80 0,80" />
+        <polygon points="15,15 65,15 65,65 15,65" />
+        <polygon points="120,0 145,0 145,25 120,25" />
+      </svg>
+    `;
+    const workerUrl = path.resolve(__dirname, '../dist/worker.js');
+
+    const runWith = async (useHoles) => {
+      const nest = new SvgNest();
+      const root = nest.parseSvg(svg);
+      nest.setBin(root.querySelector('#bin'));
+      nest.config({
+        spacing: 1,
+        rotations: 1,
+        populationSize: 2,
+        useHoles,
+        workerUrl
+      });
+      return new Promise((resolve, reject) => {
+        const timeout = setTimeout(() => {
+          nest.stop();
+          reject(new Error('Test timed out'));
+        }, 10000);
+        nest.start(() => {}, (svgList, efficiency, placedParts, totalParts) => {
+          if (svgList) {
+            clearTimeout(timeout);
+            nest.stop();
+            resolve({ svgList, placedParts, totalParts, efficiency });
+          }
+        });
+      });
+    };
+
+    const withHoles = await runWith(true);
+    expect(withHoles.placedParts).toBe(2);
+    expect(withHoles.svgList.length).toBe(1);
+
+    const withoutHoles = await runWith(false);
+    expect(withoutHoles.placedParts).toBe(2);
+    expect(withoutHoles.svgList.length).toBe(2);
+  });
 });
 
 describe('SvgNest API Edge Cases', () => {

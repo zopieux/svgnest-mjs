@@ -3,6 +3,11 @@ export interface Point {
   Y: number;
 }
 
+export interface SerializedPolygon {
+  points: Point[];
+  children?: SerializedPolygon[];
+}
+
 export interface Polygon extends Array<Point> {
   x?: number;
   y?: number;

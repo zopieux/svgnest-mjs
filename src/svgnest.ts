@@ -11,7 +11,17 @@ import { initClipper } from './util/clipper.js';
 // @ts-ignore
 import SvgWorker from './util/worker.js?worker';
 import WebWorker from 'web-worker';
-import { Point, Polygon, Config, Placement, Result } from './types.js';
+import { Point, Polygon, SerializedPolygon, Config, Placement, Result } from './types.js';
+
+function serializePolygon(p: Polygon): SerializedPolygon {
+  const sp: SerializedPolygon = {
+    points: p.map((pt) => ({ X: pt.X, Y: pt.Y }))
+  };
+  if (p.children && p.children.length > 0) {
+    sp.children = p.children.map(serializePolygon);
+  }
+  return sp;
+}
 
 // Dynamic import for WASM worker pool (browser-only, uses Vite's ?worker syntax)
 type WasmWorkerPoolType = import('./wasm-worker-pool.js').WasmWorkerPool;
@@ -228,17 +238,7 @@ export class SvgNest {
       this.binPolygon.reverse();
     }
 
-    for (let i = 0; i < this.tree.length; i++) {
-      const start = this.tree[i][0];
-      const end = this.tree[i][this.tree[i].length - 1];
-      if (start === end || (GeometryUtil.almostEqual(start.X, end.X) && GeometryUtil.almostEqual(start.Y, end.Y))) {
-        this.tree[i].pop();
-      }
-
-      if (GeometryUtil.polygonArea(this.tree[i]) > 0) {
-        this.tree[i].reverse();
-      }
-    }
+    this.normalizeTree(this.tree);
     
     this.initWorkers();
 
@@ -451,7 +451,11 @@ export class SvgNest {
         key = { A: placed.id, B: part.id, inside: false, Arotation: rotations[j], Brotation: rotations[i] };
         const sskey = makeNfpKey(placed.id!, part.id!, false, rotations[j], rotations[i]);
         if (!this.nfpCache[sskey]) {
-          nfpPairs.push({ A: placed, B: part, key: key });
+          // postMessage strips custom expando properties from Arrays, so pass hole children separately
+          const Achildren = placed.children && placed.children.length > 0
+            ? placed.children.map(serializePolygon)
+            : undefined;
+          nfpPairs.push({ A: placed, Achildren, B: part, key: key });
         }
         else {
           newCache[sskey] = this.nfpCache[sskey];
@@ -533,6 +537,25 @@ export class SvgNest {
     });
   }
 
+  normalizeTree(polys: Polygon[]): void {
+    for (let i = 0; i < polys.length; i++) {
+      const poly = polys[i];
+      if (poly.length > 1) {
+        const start = poly[0];
+        const end = poly[poly.length - 1];
+        if (start === end || (GeometryUtil.almostEqual(start.X, end.X) && GeometryUtil.almostEqual(start.Y, end.Y))) {
+          poly.pop();
+        }
+      }
+      if (GeometryUtil.polygonArea(poly) > 0) {
+        poly.reverse();
+      }
+      if (poly.children && poly.children.length > 0) {
+        this.normalizeTree(poly.children);
+      }
+    }
+  }
+
   offsetTree(t: Polygon[], offset: number, offsetFunction: (p: Polygon, o: number) => Polygon[]): void {
     for (let i = 0; i < t.length; i++) {
       const offsetpaths = offsetFunction(t[i], offset);
@@ -540,9 +563,8 @@ export class SvgNest {
         Array.prototype.splice.apply(t[i], ([0, t[i].length] as any).concat(offsetpaths[0]));
       }
 
-      const anyT = t[i] as any;
-      if (anyT.childNodes && anyT.childNodes.length > 0) {
-        this.offsetTree(anyT.childNodes, -offset, offsetFunction);
+      if (t[i].children && t[i].children!.length > 0) {
+        this.offsetTree(t[i].children!, -offset, offsetFunction);
       }
     }
   }

@@ -1,6 +1,14 @@
 import * as clipper from './util/clipper.js';
 import GeometryUtil from './util/geometry.js';
-import { Point, Polygon } from './types.js';
+import { Point, Polygon, SerializedPolygon } from './types.js';
+
+function deserializePolygon(sp: SerializedPolygon): Polygon {
+    const poly = sp.points.map((pt) => ({ X: pt.X, Y: pt.Y })) as Polygon;
+    if (sp.children && sp.children.length > 0) {
+        poly.children = sp.children.map(deserializePolygon);
+    }
+    return poly;
+}
 
 function clonePolygon(polygon: Polygon): Polygon {
     const clone: Point[] = [];
@@ -91,6 +99,7 @@ function minkowskiDifference(A: Polygon, B: Polygon): Point[][] {
 
 interface NfpPair {
     A: Polygon;
+    Achildren?: SerializedPolygon[];
     B: Polygon;
     key: {
         Arotation: number;
@@ -106,7 +115,10 @@ export function calculateNFP({ pair, searchEdges, useHoles }: { pair: NfpPair; s
         return null;
     }
 
-    const A = rotatePolygon(pair.A, pair.key.Arotation);
+    const baseA = (pair.Achildren && pair.Achildren.length > 0)
+        ? Object.assign(clonePolygon(pair.A), { children: pair.Achildren.map(deserializePolygon) })
+        : pair.A;
+    const A = rotatePolygon(baseA, pair.key.Arotation);
     const B = rotatePolygon(pair.B, pair.key.Brotation);
 
     let nfp: Point[][] | null;
