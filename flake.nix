@@ -55,6 +55,14 @@
           buildInputs = with pkgs; [
             nodejs
             yarn
+            rustc
+            cargo
+            lld
+            wasm-pack
+            wasm-bindgen-cli
+            binaryen
+            rustfmt
+            clippy
           ];
         };
       }

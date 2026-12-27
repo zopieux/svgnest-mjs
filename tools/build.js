@@ -64,18 +64,28 @@ const webWorkerStubPlugin = {
   },
 };
 
-// Plugin to resolve WASM package imports to relative paths
-const wasmResolvePlugin = {
-  name: 'wasm-resolve',
-  setup(build) {
-    // Resolve imports from wasm-geometry/pkg to the dist/wasm folder
-    build.onResolve({ filter: /svgnest_wasm\.js$/ }, args => {
-      return { path: './wasm/svgnest_wasm.js', external: true };
-    });
-  },
-};
+function buildWasmIfNeeded() {
+  const wasmDir = path.join(rootDir, "wasm-geometry");
+  const outWasm = path.join(wasmPkgDir, "svgnest_wasm_bg.wasm");
+  const srcDir = path.join(wasmDir, "src");
+  const sources = [
+    path.join(wasmDir, "Cargo.toml"),
+    ...fs.readdirSync(srcDir).filter(f => f.endsWith(".rs")).map(f => path.join(srcDir, f)),
+  ];
+  const needsBuild = !fs.existsSync(outWasm) ||
+    sources.some(s => fs.statSync(s).mtimeMs > fs.statSync(outWasm).mtimeMs);
+  if (!needsBuild) return;
+
+  console.log("Building Rust/WASM nesting engine...");
+  execSync("cargo build --target wasm32-unknown-unknown --release", { cwd: wasmDir, stdio: "inherit" });
+  const meta = JSON.parse(execSync("cargo metadata --format-version 1 --no-deps", { cwd: wasmDir }).toString());
+  const builtWasm = path.join(meta.target_directory, "wasm32-unknown-unknown", "release", "svgnest_wasm.wasm");
+  execSync(`wasm-bindgen --target web --out-dir "${wasmPkgDir}" --out-name svgnest_wasm "${builtWasm}"`, { cwd: wasmDir, stdio: "inherit" });
+  execSync(`wasm-opt -O3 --strip-debug "${outWasm}" -o "${outWasm}"`, { cwd: wasmDir, stdio: "inherit" });
+}
 
 async function build() {
+  buildWasmIfNeeded();
   console.log("Building main library...");
   
   // Build ESM version
@@ -85,64 +95,25 @@ async function build() {
     format: "esm",
     outfile: path.join(distDir, "svgnest.mjs"),
     platform: "browser",
+    target: "es2022",
     sourcemap: true,
     external: ["url", "path"],
+    loader: { ".wasm": "binary" },
     plugins: [workerPlugin, webWorkerStubPlugin],
-  });
-
-  // Build CJS version
-  await esbuild.build({
-    entryPoints: [path.join(rootDir, "src/index.ts")],
-    bundle: true,
-    format: "cjs",
-    outfile: path.join(distDir, "svgnest.cjs"),
-    platform: "browser",
-    sourcemap: true,
-    external: ["url", "path", "web-worker"],
-    plugins: [workerPlugin],
   });
 
   console.log("Building workers...");
   
-  // Build standalone JS Worker (NFP + placement)
+  // Build standalone Rust/WASM Worker (NFP + placement)
   await esbuild.build({
     entryPoints: [path.join(rootDir, "src/util/worker.ts")],
     bundle: true,
     format: "iife",
     outfile: path.join(distDir, "worker.js"),
     platform: "browser",
-    target: "esnext",
+    target: "es2022",
+    loader: { ".wasm": "binary" },
   });
-
-  // Build WASM NFP Worker (ESM format for proper import.meta support)
-  await esbuild.build({
-    entryPoints: [path.join(rootDir, "src/wasm-nfp-worker.ts")],
-    bundle: true,
-    format: "esm",
-    outfile: path.join(distDir, "wasm-nfp-worker.js"),
-    platform: "browser",
-    target: "esnext",
-    plugins: [wasmResolvePlugin],
-  });
-
-  console.log("Copying WASM files...");
-  
-  // Copy WASM package files to dist/wasm
-  const wasmDistDir = path.join(distDir, "wasm");
-  if (!fs.existsSync(wasmDistDir)) {
-    fs.mkdirSync(wasmDistDir, { recursive: true });
-  }
-  
-  const wasmFiles = ['svgnest_wasm.js', 'svgnest_wasm_bg.wasm', 'svgnest_wasm.d.ts'];
-  for (const file of wasmFiles) {
-    const src = path.join(wasmPkgDir, file);
-    const dest = path.join(wasmDistDir, file);
-    if (fs.existsSync(src)) {
-      fs.copyFileSync(src, dest);
-    } else {
-      console.warn(`Warning: ${src} not found`);
-    }
-  }
 
   // Create dist/package.json
   const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf8"));
@@ -151,17 +122,15 @@ async function build() {
     version: pkg.version,
     description: pkg.description,
     type: "module",
-    main: "dist/svgnest.cjs",
+    main: "dist/svgnest.mjs",
     module: "dist/svgnest.mjs",
     types: "dist/index.d.ts",
     exports: {
       ".": {
         "import": "./dist/svgnest.mjs",
-        "require": "./dist/svgnest.cjs",
         "types": "./dist/index.d.ts"
       },
-      "./worker": "./dist/worker.js",
-      "./wasm-worker": "./dist/wasm-nfp-worker.js"
+      "./worker": "./dist/worker.js"
     },
     dependencies: pkg.dependencies,
     repository: pkg.repository,

@@ -1,13 +1,18 @@
 import SvgParser from './util/parser.js';
 import GeometryUtil from './util/geometry.js';
-import { CanonicalMeta, makeNfpKey, resolveCanonicalPair } from './util/nfp-key.js';
-import GeneticAlgorithm from './genetic-algorithm.js';
-import * as clipper from './util/clipper.js';
-export { initClipper } from './util/clipper.js';
+import { getNestWasm } from './util/wasm.js';
+export { initNestWasm as initClipper } from './util/wasm.js';
+import type { WasmGa } from '../wasm-geometry/pkg/svgnest_wasm.js';
 // @ts-ignore
 import SvgWorker from './util/worker.js?worker';
 import WebWorker from 'web-worker';
-import { Point, Polygon, SerializedPolygon, Config, Placement, Result } from './types.js';
+import { Point, Polygon, Config, Placement, Result } from './types.js';
+
+interface CanonicalMeta {
+  shapeIds: number[];
+  origins: Point[];
+  hasHoles: boolean[];
+}
 
 function shiftPoints(pts: Point[], ox: number, oy: number): Polygon {
   const shifted = new Array(pts.length) as unknown as Polygon;
@@ -36,32 +41,6 @@ function shapeSignature(canon: Polygon): string {
   return rings.map(encodePoints).join(';H;');
 }
 
-function serializePolygon(p: Polygon): SerializedPolygon {
-  const sp: SerializedPolygon = {
-    points: p.map((pt) => ({ X: pt.X, Y: pt.Y }))
-  };
-  if (p.children && p.children.length > 0) {
-    sp.children = p.children.map(serializePolygon);
-  }
-  return sp;
-}
-
-// Dynamic import for WASM worker pool (browser-only, uses Vite's ?worker syntax)
-type WasmWorkerPoolType = import('./wasm-worker-pool.js').WasmWorkerPool;
-let WasmWorkerPoolClass: (new (options?: any) => WasmWorkerPoolType) | null = null;
-
-async function loadWasmWorkerPool(): Promise<typeof WasmWorkerPoolClass> {
-  if (WasmWorkerPoolClass) return WasmWorkerPoolClass;
-  try {
-    const mod = await import('./wasm-worker-pool.js');
-    WasmWorkerPoolClass = mod.WasmWorkerPool;
-    return WasmWorkerPoolClass;
-  } catch (e) {
-    console.warn('WASM worker pool not available:', e);
-    return null;
-  }
-}
-
 const WorkerCtor = (typeof Worker !== 'undefined') ? Worker : WebWorker;
 
 interface WorkerWithStatus extends Worker {
@@ -75,7 +54,6 @@ export class SvgNest {
   private bin: Element | null = null;
   private binPolygon: Polygon | null = null;
   private binBounds: { x: number; y: number; width: number; height: number } | null = null;
-  private nfpCache: Record<string, Point[][]> = {};
   private configData: Config = {
     clipperScale: 1000000, // Reduced from 10^7 to 10^6 to avoid BigInt overhead
     curveTolerance: 0.3,
@@ -93,23 +71,25 @@ export class SvgNest {
 
   private working = false;
   private running = false;
-  private GA: GeneticAlgorithm | null = null;
+  private GA: WasmGa | null = null;
   private best: Result | null = null;
   private workerTimer: ReturnType<typeof setTimeout> | null = null;
   private progress = 0;
   
   private workers: WorkerWithStatus[] = [];
-  private wasmWorkerPool: WasmWorkerPoolType | null = null;
   private workerQueue: Record<string, (err: any, res: any) => void> = {};
   private activeTasks = 0;
   private taskIdCounter = 0;
-  private pendingTasks: { type: string; data: any; id: string }[] = [];
+  private pendingTasks: { type: string; data: any; id: string; transfer?: Transferable[] }[] = [];
   private pendingHead = 0;
   private onProgress: ((p: number) => void) | null = null;
   private canonShapes: Polygon[] = [];
   private canonicalMeta: CanonicalMeta = { shapeIds: [], origins: [], hasHoles: [] };
-  private nfpLog: [string, Point[][]][] = [];
+  private nfpSeen = new Set<string>();
+  private nfpChunks: Int32Array[] = [];
+  private nfpEntryCount = 0;
   private syncedWorkers = new WeakMap<WorkerWithStatus, number>();
+  private workersInitPromise: Promise<void> = Promise.resolve();
 
   parseSvg(svgstring: string): SVGSVGElement {
     this.stop();
@@ -164,9 +144,11 @@ export class SvgNest {
     SvgParser.config({ tolerance: this.configData.curveTolerance });
 
     this.best = null;
-    this.nfpCache = {};
     this.binPolygon = null;
-    this.GA = null;
+    if (this.GA) {
+      this.GA.free();
+      this.GA = null;
+    }
 
     return this.configData;
   }
@@ -220,10 +202,15 @@ export class SvgNest {
 
     this.normalizeTree(this.tree);
     
-    this.nfpCache = {};
-    this.nfpLog = [];
+    this.nfpSeen.clear();
+    this.nfpChunks = [];
+    this.nfpEntryCount = 0;
     this.buildCanonicalShapes(this.tree, this.configData.useHoles);
     this.initWorkers();
+    const problem = this.packProblem(this.tree, this.binPolygon, this.configData);
+    this.workersInitPromise = Promise.all(
+      this.workers.map(w => this.sendToWorker(w, 'initProblem', problem))
+    ).then(() => {});
 
     this.working = false;
     this.running = true;
@@ -276,34 +263,6 @@ export class SvgNest {
       this.workers.forEach(w => w.terminate());
       this.workers = [];
       
-      // If WASM is enabled, also initialize the WASM worker pool (async)
-      if (this.configData.useWasm) {
-          if (this.wasmWorkerPool) {
-              this.wasmWorkerPool.terminate();
-              this.wasmWorkerPool = null;
-          }
-          // Load WASM worker pool dynamically (browser-only)
-          loadWasmWorkerPool().then(WasmWorkerPoolCtor => {
-              if (!WasmWorkerPoolCtor) {
-                  console.warn('WASM workers not available, falling back to JS workers');
-                  this.configData.useWasm = false;
-                  return;
-              }
-              this.wasmWorkerPool = new WasmWorkerPoolCtor({
-                  wasmUrl: this.configData.wasmUrl ?? undefined,
-                  workerUrl: this.configData.wasmWorkerUrl ?? undefined
-              });
-              // Initialize async - it will be ready by the time we need it
-              this.wasmWorkerPool.init().catch(err => {
-                  console.error('Failed to initialize WASM worker pool:', err);
-                  this.configData.useWasm = false; // Fall back to JS workers
-              });
-          }).catch(err => {
-              console.warn('WASM workers not available:', err);
-              this.configData.useWasm = false;
-          });
-      }
-      
       const hw = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) ? navigator.hardwareConcurrency : 4;
       const concurrency = Math.max(1, Math.min(hw, Math.max(4, Math.min(this.configData.populationSize, 12))));
       
@@ -335,16 +294,17 @@ export class SvgNest {
       this.processQueue();
   }
   
-  runTask(type: string, data: any, cb: (err: any, res: any) => void): void {
+  runTask(type: string, data: any, cb: (err: any, res: any) => void, transfer?: Transferable[]): void {
       const worker = this.workers.find(w => !w.busy);
       const id = String(++this.taskIdCounter);
       this.workerQueue[id] = cb;
       if (worker) {
           worker.busy = true;
           this.activeTasks++;
-          worker.postMessage({ type, data, id });
+          if (transfer) worker.postMessage({ type, data, id }, transfer);
+          else worker.postMessage({ type, data, id });
       } else {
-          this.pendingTasks.push({ type, data, id });
+          this.pendingTasks.push({ type, data, id, transfer });
       }
   }
   
@@ -352,10 +312,11 @@ export class SvgNest {
       while (this.pendingHead < this.pendingTasks.length) {
           const worker = this.workers.find(w => !w.busy);
           if (!worker) return;
-          const task = this.pendingTasks[this.pendingHead++];
+          const { type, data, id, transfer } = this.pendingTasks[this.pendingHead++];
           worker.busy = true;
           this.activeTasks++;
-          worker.postMessage(task);
+          if (transfer) worker.postMessage({ type, data, id }, transfer);
+          else worker.postMessage({ type, data, id });
       }
       if (this.pendingHead > 0 && this.pendingHead === this.pendingTasks.length) {
           this.pendingTasks = [];
@@ -364,7 +325,7 @@ export class SvgNest {
   }
 
 
-  sendToWorker(worker: WorkerWithStatus, type: string, data: any): Promise<any> {
+  sendToWorker(worker: WorkerWithStatus, type: string, data: any, transfer?: Transferable[]): Promise<any> {
       return new Promise((resolve, reject) => {
           const id = String(++this.taskIdCounter);
           this.workerQueue[id] = (err, res) => {
@@ -373,76 +334,104 @@ export class SvgNest {
           };
           worker.busy = true;
           this.activeTasks++;
-          worker.postMessage({ type, data, id });
+          if (transfer) worker.postMessage({ type, data, id }, transfer);
+          else worker.postMessage({ type, data, id });
       });
   }
 
-  private packNfpEntries(entries: [string, Point[][]][]): {
-      keys: string[];
-      polyCounts: Int32Array;
-      vertCounts: Int32Array;
-      coords: Float64Array;
-  } {
-      const n = entries.length;
-      const keys = new Array<string>(n);
-      const polyCounts = new Int32Array(n);
-      let totalPolys = 0;
-      let totalVerts = 0;
-      for (let i = 0; i < n; i++) {
-          keys[i] = entries[i][0];
-          const polys = entries[i][1];
-          const pLen = polys ? polys.length : 0;
-          polyCounts[i] = pLen;
-          totalPolys += pLen;
-          for (let p = 0; p < pLen; p++) {
-              totalVerts += polys[p].length;
-          }
+  private packProblem(tree: Polygon[], binPolygon: Polygon, config: Config) {
+    const binCoords = new Float64Array(binPolygon.length * 2);
+    for (let i = 0; i < binPolygon.length; i++) {
+      binCoords[i * 2] = binPolygon[i].X;
+      binCoords[i * 2 + 1] = binPolygon[i].Y;
+    }
+
+    const canonMetaArr: number[] = [this.canonShapes.length];
+    const canonCoordsArr: number[] = [];
+    for (let i = 0; i < this.canonShapes.length; i++) {
+      const cs = this.canonShapes[i];
+      const holes = config.useHoles && cs.children ? cs.children : [];
+      canonMetaArr.push(cs.length, holes.length);
+      for (let v = 0; v < cs.length; v++) {
+        canonCoordsArr.push(cs[v].X, cs[v].Y);
       }
-      const vertCounts = new Int32Array(totalPolys);
-      const coords = new Float64Array(totalVerts * 2);
-      let vOff = 0;
-      let cOff = 0;
-      for (let i = 0; i < n; i++) {
-          const polys = entries[i][1];
-          const pLen = polys ? polys.length : 0;
-          for (let p = 0; p < pLen; p++) {
-              const poly = polys[p];
-              const vLen = poly.length;
-              vertCounts[vOff++] = vLen;
-              for (let v = 0; v < vLen; v++) {
-                  coords[cOff++] = poly[v].X;
-                  coords[cOff++] = poly[v].Y;
-              }
-          }
+      for (let h = 0; h < holes.length; h++) {
+        const hole = holes[h];
+        canonMetaArr.push(hole.length);
+        for (let v = 0; v < hole.length; v++) {
+          canonCoordsArr.push(hole[v].X, hole[v].Y);
+        }
       }
-      return { keys, polyCounts, vertCounts, coords };
+    }
+
+    const partShapeIds = new Int32Array(tree.length);
+    const originsFlat = new Float64Array(tree.length * 2);
+    for (let i = 0; i < tree.length; i++) {
+      const id = tree[i].id!;
+      partShapeIds[id] = this.canonicalMeta.shapeIds[id];
+      const orig = this.canonicalMeta.origins[id];
+      originsFlat[id * 2] = orig.X;
+      originsFlat[id * 2 + 1] = orig.Y;
+    }
+
+    return {
+      binCoords,
+      canonMeta: new Int32Array(canonMetaArr),
+      canonCoords: new Float64Array(canonCoordsArr),
+      partShapeIds,
+      originsFlat,
+      numRot: Math.max(config.rotations || 1, 1),
+      useHoles: !!config.useHoles,
+      exploreConcave: !!config.exploreConcave
+    };
+  }
+
+  private concatChunks(chunks: Int32Array[]): Int32Array {
+    let totalEntries = 0;
+    let totalInts = 1;
+    for (let i = 0; i < chunks.length; i++) {
+      totalEntries += chunks[i][0];
+      totalInts += chunks[i].length - 1;
+    }
+    const merged = new Int32Array(totalInts);
+    merged[0] = totalEntries;
+    let off = 1;
+    for (let i = 0; i < chunks.length; i++) {
+      const c = chunks[i];
+      if (c.length > 1) {
+        merged.set(c.subarray(1), off);
+        off += c.length - 1;
+      }
+    }
+    return merged;
   }
 
   syncWorkerCaches(maxWorkers?: number): Promise<WorkerWithStatus[]> {
-      const targetLen = this.nfpLog.length;
+      const targetLen = this.nfpChunks.length;
       const count = maxWorkers !== undefined ? Math.min(maxWorkers, this.workers.length) : this.workers.length;
       const subset = this.workers.slice(0, count);
       const promises: Promise<any>[] = [];
-      const packedByStart = new Map<number, ReturnType<SvgNest['packNfpEntries']>>();
+      const packedByStart = new Map<number, Int32Array>();
       for (let i = 0; i < subset.length; i++) {
           const w = subset[i];
           const synced = this.syncedWorkers.get(w) ?? 0;
           if (synced < targetLen) {
               let packed = packedByStart.get(synced);
               if (!packed) {
-                  packed = this.packNfpEntries(this.nfpLog.slice(synced));
+                  packed = this.concatChunks(this.nfpChunks.slice(synced));
                   packedByStart.set(synced, packed);
               }
               this.syncedWorkers.set(w, targetLen);
-              promises.push(this.sendToWorker(w, 'syncNfp', packed));
+              promises.push(this.sendToWorker(w, 'syncNfp', { packed }));
           }
       }
       return promises.length > 0 ? Promise.all(promises).then(() => subset) : Promise.resolve(subset);
   }
 
   resetWorkerCaches(): Promise<void> {
-      this.nfpCache = {};
-      this.nfpLog = [];
+      this.nfpSeen.clear();
+      this.nfpChunks = [];
+      this.nfpEntryCount = 0;
       const promises: Promise<any>[] = [];
       for (let i = 0; i < this.workers.length; i++) {
           const w = this.workers[i];
@@ -452,149 +441,174 @@ export class SvgNest {
       return promises.length > 0 ? Promise.all(promises).then(() => {}) : Promise.resolve();
   }
 
-  runNfpBatched(pairs: any[], env: { searchEdges: boolean; useHoles: boolean }): Promise<any[]> {
-      if (pairs.length === 0) return Promise.resolve([]);
-      const numChunks = Math.min(pairs.length, Math.max(1, this.workers.length * 4));
-      const chunkSize = Math.ceil(pairs.length / numChunks);
-      const chunks: any[][] = [];
-      for (let i = 0; i < pairs.length; i += chunkSize) {
-          chunks.push(pairs.slice(i, i + chunkSize));
+  runNfpBatched(tasks: number[]): Promise<void> {
+      const taskCount = tasks.length / 4;
+      if (taskCount === 0) return Promise.resolve();
+      const numChunks = Math.min(taskCount, Math.max(1, this.workers.length * 4));
+      const chunkTasks = Math.ceil(taskCount / numChunks);
+      const chunks: Int32Array[] = [];
+      for (let i = 0; i < taskCount; i += chunkTasks) {
+          const end = Math.min(taskCount, i + chunkTasks);
+          chunks.push(Int32Array.from(tasks.slice(i * 4, end * 4)));
       }
       return new Promise((resolve, reject) => {
-          const out: any[] = [];
           let completedChunks = 0;
           let completedPairs = 0;
           let hasError = false;
           for (let c = 0; c < chunks.length; c++) {
               const chunk = chunks[c];
-              this.runTask('nfpBatch', { pairs: chunk, ...env }, (err, res) => {
+              const chunkLen = chunk.length / 4;
+              this.runTask('nfpBatch', { tasks: chunk }, (err, res: Int32Array) => {
                   if (hasError) return;
                   if (err) {
                       hasError = true;
                       reject(err);
                       return;
                   }
-                  for (let i = 0; i < res.length; i++) {
-                      if (res[i]) out.push(res[i]);
+                  if (res && res.length > 1 && res[0] > 0) {
+                      this.nfpChunks.push(res);
+                      this.nfpEntryCount += res[0];
                   }
-                  completedPairs += chunk.length;
+                  completedPairs += chunkLen;
                   completedChunks++;
                   if (this.onProgress) {
-                      this.progress = completedPairs / pairs.length;
+                      this.progress = completedPairs / taskCount;
                       this.onProgress(this.progress);
                   }
                   if (completedChunks === chunks.length) {
-                      resolve(out);
+                      resolve();
                   }
-              });
+              }, [chunk.buffer]);
           }
       });
+  }
+
+  private unpackPlacement(buf: Float64Array, binArea: number): Result {
+    const fitness = buf[0];
+    const unplacedCount = buf[1];
+    const numBins = buf[2];
+    let off = 3;
+    const placements: Placement[][] = new Array(numBins);
+    for (let b = 0; b < numBins; b++) {
+      const len = buf[off++];
+      const bin: Placement[] = new Array(len);
+      for (let i = 0; i < len; i++) {
+        bin[i] = {
+          id: buf[off++],
+          x: buf[off++],
+          y: buf[off++],
+          rotation: buf[off++]
+        };
+      }
+      placements[b] = bin;
+    }
+    return { placements, fitness, paths: new Array(unplacedCount), area: binArea };
+  }
+
+  private createGa(tree: Polygon[], binPolygon: Polygon, config: Config): WasmGa {
+    const numRot = Math.max(config.rotations || 1, 1);
+    const adam = tree.slice(0);
+    adam.sort((a, b) => Math.abs(GeometryUtil.polygonArea(b)) - Math.abs(GeometryUtil.polygonArea(a)));
+    const adamOrder = Int32Array.from(adam, p => p.id!);
+
+    const partRotWH = new Float64Array(tree.length * numRot * 2);
+    for (let i = 0; i < tree.length; i++) {
+      const p = tree[i];
+      const base = p.id! * numRot * 2;
+      for (let r = 0; r < numRot; r++) {
+        const rad = r * (2 * Math.PI / numRot);
+        const sin = Math.sin(rad);
+        const cos = Math.cos(rad);
+        let xmin = Infinity, xmax = -Infinity, ymin = Infinity, ymax = -Infinity;
+        for (let v = 0; v < p.length; v++) {
+          const rx = p[v].X * cos - p[v].Y * sin;
+          const ry = p[v].X * sin + p[v].Y * cos;
+          if (rx < xmin) xmin = rx;
+          if (rx > xmax) xmax = rx;
+          if (ry < ymin) ymin = ry;
+          if (ry > ymax) ymax = ry;
+        }
+        partRotWH[base + r * 2] = xmax - xmin;
+        partRotWH[base + r * 2 + 1] = ymax - ymin;
+      }
+    }
+
+    const binBounds = GeometryUtil.getPolygonBounds(binPolygon);
+    const seedLo = (Math.random() * 0x100000000) >>> 0;
+    const seedHi = (Math.random() * 0x100000000) >>> 0;
+    return new (getNestWasm().WasmGa)(
+      binBounds ? binBounds.width : 0,
+      binBounds ? binBounds.height : 0,
+      partRotWH,
+      adamOrder,
+      config.populationSize,
+      config.mutationRate,
+      numRot,
+      seedLo,
+      seedHi
+    );
   }
 
   launchWorkers(tree: Polygon[], binPolygon: Polygon, config: Config, progressCallback: (p: number) => void, displayCallback: (svgs?: SVGSVGElement[], fitness?: number, numPlaced?: number, total?: number) => void, onDone?: () => void): void {
     this.onProgress = progressCallback;
 
     if (this.GA === null) {
-      const adam = tree.slice(0);
-
-      adam.sort((a, b) => {
-        return Math.abs(GeometryUtil.polygonArea(b)) - Math.abs(GeometryUtil.polygonArea(a));
-      });
-
-      this.GA = new GeneticAlgorithm(adam, binPolygon, config);
-    }
-
-    let unevaluated = this.GA.population.filter(ind => !ind.fitness);
-    if (unevaluated.length === 0) {
-      this.GA.generation();
-      unevaluated = this.GA.population.filter(ind => !ind.fitness);
+      this.GA = this.createGa(tree, binPolygon, config);
     }
 
     // Evaluate individual 0 alone first so time-to-first-result stays minimal
-    const batch = (this.best === null && unevaluated.length > 1) ? [unevaluated[0]] : unevaluated;
+    const packedBatch = this.GA.next_batch(this.best === null);
+    const batchCount = packedBatch[0];
+    const nParts = packedBatch[1];
+    const batch: { popIdx: number; order: Int32Array; rotIndices: Int32Array }[] = new Array(batchCount);
+    const stride = 1 + nParts * 2;
+    for (let b = 0; b < batchCount; b++) {
+      const base = 2 + b * stride;
+      batch[b] = {
+        popIdx: packedBatch[base],
+        order: packedBatch.slice(base + 1, base + 1 + nParts),
+        rotIndices: packedBatch.slice(base + 1 + nParts, base + stride)
+      };
+    }
+
     const useHoles = config.useHoles;
-    const useCanonical = !config.useWasm && this.canonShapes.length > 0;
+    const numRot = Math.max(config.rotations || 1, 1);
 
-    const resetPromise = this.nfpLog.length > 250000 ? this.resetWorkerCaches() : Promise.resolve();
-
-    resetPromise.then(() => {
-      const nfpPairs: any[] = [];
-      const queuedKeys = new Set<string>();
-      const enqueueNfp = (
-        key: { A: number; B: number; inside: boolean; Arotation: number; Brotation: number },
-        A: Polygon,
-        B: Polygon,
-        keyStr: string
-      ) => {
-        if (this.nfpCache[keyStr] || queuedKeys.has(keyStr)) return;
-        queuedKeys.add(keyStr);
-        const Achildren = (!key.inside && useHoles && A.children && A.children.length > 0)
-          ? A.children.map(serializePolygon)
-          : undefined;
-        nfpPairs.push(Achildren ? { A, Achildren, B, key } : { A, B, key });
+    this.workersInitPromise.then(() => {
+      return this.nfpEntryCount > 250000 ? this.resetWorkerCaches() : undefined;
+    }).then(() => {
+      const tasks: number[] = [];
+      const enqueue = (inside: number, cA: number, cB: number, rotIdx: number) => {
+        const keyStr = `${inside}|${cA}|${cB}|${rotIdx}`;
+        if (this.nfpSeen.has(keyStr)) return;
+        this.nfpSeen.add(keyStr);
+        tasks.push(inside, cA, cB, rotIdx);
       };
 
+      const { shapeIds, hasHoles } = this.canonicalMeta;
       for (let b = 0; b < batch.length; b++) {
-        const ind = batch[b];
-        const placelist = ind.placement;
-        const rotations = ind.rotation;
-        for (let i = 0; i < placelist.length; i++) {
-          const part = placelist[i];
-          const pId = part.id!;
-          const pRot = rotations[i];
-          const bShape = useCanonical ? this.canonicalMeta.shapeIds[pId] : pId;
-          const bPoly = useCanonical ? this.canonShapes[bShape] : part;
-          enqueueNfp(
-            { A: binPolygon.id!, B: bShape, inside: true, Arotation: 0, Brotation: pRot },
-            binPolygon,
-            bPoly,
-            makeNfpKey(binPolygon.id!, bShape, true, 0, pRot)
-          );
+        const { order, rotIndices } = batch[b];
+        for (let i = 0; i < order.length; i++) {
+          const sB = shapeIds[order[i]];
+          const rB = rotIndices[i];
+          enqueue(1, -1, sB, rB);
           for (let j = 0; j < i; j++) {
-            const placed = placelist[j];
-            const rA = rotations[j];
-            if (useCanonical) {
-              const pair = resolveCanonicalPair(this.canonicalMeta, placed.id!, rA, pId, pRot, useHoles);
-              enqueueNfp(
-                { A: pair.cA, B: pair.cB, inside: false, Arotation: 0, Brotation: pair.cRot },
-                this.canonShapes[pair.cA],
-                this.canonShapes[pair.cB],
-                pair.key
-              );
-            } else {
-              enqueueNfp(
-                { A: placed.id!, B: pId, inside: false, Arotation: rA, Brotation: pRot },
-                placed,
-                part,
-                makeNfpKey(placed.id!, pId, false, rA, pRot)
-              );
-            }
+            const sA = shapeIds[order[j]];
+            const rA = rotIndices[j];
+            const canFlip = !useHoles || (!hasHoles[sA] && !hasHoles[sB]);
+            const relRot = ((rB - rA) % numRot + numRot) % numRot;
+            const revRot = ((rA - rB) % numRot + numRot) % numRot;
+            const flipped = canFlip && (sB < sA || (sA === sB && revRot < relRot));
+            enqueue(0, flipped ? sB : sA, flipped ? sA : sB, flipped ? revRot : relRot);
           }
         }
       }
 
-      const nfpPromise = this.configData.useWasm && this.wasmWorkerPool
-        ? this.wasmWorkerPool.calculateNfpBatch(nfpPairs, config.exploreConcave)
-        : this.runNfpBatched(nfpPairs, {
-            searchEdges: config.exploreConcave,
-            useHoles: config.useHoles
-          });
-
-      return nfpPromise;
-    }).then((generatedNfp) => {
-      if (generatedNfp) {
-        for (let i = 0; i < generatedNfp.length; i++) {
-          const Nfp = generatedNfp[i];
-          if (Nfp) {
-            const nfpKeyStr = makeNfpKey(Nfp.key.A, Nfp.key.B, Nfp.key.inside, Nfp.key.Arotation, Nfp.key.Brotation);
-            this.nfpCache[nfpKeyStr] = Nfp.value;
-            this.nfpLog.push([nfpKeyStr, Nfp.value]);
-          }
-        }
-      }
+      return this.runNfpBatched(tasks);
+    }).then(() => {
       return this.syncWorkerCaches(batch.length);
     }).then((syncedSubset) => {
-      if (!this.running || !syncedSubset) {
+      if (!this.running || !syncedSubset || syncedSubset.length === 0) {
         this.working = false;
         return;
       }
@@ -606,21 +620,10 @@ export class SvgNest {
         let hasError = false;
 
         for (let b = 0; b < batch.length; b++) {
-          const ind = batch[b];
-          const placelist = ind.placement;
-          const rotations = ind.rotation;
-          const payload = {
-            paths: placelist,
-            binPolygon,
-            ids: placelist.map(p => p.id!),
-            rotations,
-            config,
-            useWorkerCache: true,
-            canonical: useCanonical ? this.canonicalMeta : undefined
-          };
-
+          const { popIdx, order, rotIndices } = batch[b];
+          const payload = { order, rotIndices };
           const targetWorker = syncedSubset[b % syncedSubset.length];
-          const onPlace = (err: any, bestresult: any) => {
+          const onPlace = (err: any, raw: Float64Array | null) => {
             if (hasError) return;
             if (err) {
               hasError = true;
@@ -628,26 +631,26 @@ export class SvgNest {
               return;
             }
 
-            if (this.running && bestresult) {
-              ind.fitness = bestresult.fitness;
+            if (this.running && raw) {
+              const bestresult = this.unpackPlacement(raw, binArea);
+              if (this.GA) this.GA.set_fitness(popIdx, bestresult.fitness);
               if (!this.best || bestresult.fitness < this.best.fitness) {
                 this.best = bestresult;
 
                 let placedArea = 0;
                 let totalArea = 0;
-                const numParts = placelist.length;
                 let numPlacedParts = 0;
 
-                for (let i = 0; i < this.best!.placements.length; i++) {
+                for (let i = 0; i < this.best.placements.length; i++) {
                   totalArea += binArea;
-                  for (let j = 0; j < this.best!.placements[i].length; j++) {
+                  for (let j = 0; j < this.best.placements[i].length; j++) {
                     if (this.tree) {
-                      placedArea += Math.abs(GeometryUtil.polygonArea(this.tree[this.best!.placements[i][j].id]));
+                      placedArea += Math.abs(GeometryUtil.polygonArea(this.tree[this.best.placements[i][j].id]));
                       numPlacedParts++;
                     }
                   }
                 }
-                displayCallback(this.applyPlacement(this.best!.placements), placedArea / totalArea, numPlacedParts, numParts);
+                displayCallback(this.applyPlacement(this.best.placements), placedArea / totalArea, numPlacedParts, nParts);
               } else {
                 displayCallback();
               }
@@ -659,13 +662,14 @@ export class SvgNest {
             }
           };
 
+          const transfer: Transferable[] = [order.buffer, rotIndices.buffer];
           if (batch.length <= syncedSubset.length) {
-            this.sendToWorker(targetWorker, 'place', payload).then(
+            this.sendToWorker(targetWorker, 'place', payload, transfer).then(
               res => onPlace(null, res),
               err => onPlace(err, null)
             );
           } else {
-            this.runTask('place', payload, onPlace);
+            this.runTask('place', payload, onPlace, transfer);
           }
         }
       });
@@ -778,65 +782,50 @@ export class SvgNest {
     return polygons;
   }
 
+  private flattenPolygon(polygon: Polygon): Float64Array {
+    const out = new Float64Array(polygon.length * 2);
+    for (let i = 0; i < polygon.length; i++) {
+      out[i * 2] = polygon[i].X;
+      out[i * 2 + 1] = polygon[i].Y;
+    }
+    return out;
+  }
+
+  private unflattenPolygon(flat: Float64Array, start = 0, vLen = (flat.length - start) / 2): Polygon {
+    const poly = new Array(vLen) as unknown as Polygon;
+    for (let i = 0; i < vLen; i++) {
+      poly[i] = { X: flat[start + i * 2], Y: flat[start + i * 2 + 1] };
+    }
+    return poly;
+  }
+
   polygonOffset(polygon: Polygon, offset: number): Polygon[] {
     if (!offset || offset === 0 || GeometryUtil.almostEqual(offset, 0)) {
       return [polygon];
     }
 
-    const scale = this.configData.clipperScale;
-    const p = this.svgToClipper(polygon);
-    const newpaths = clipper.offsetPolygon(
-      p,
-      offset * scale,
-      clipper.JoinType.Round,
-      clipper.EndType.ClosedPolygon,
-      2,
-      this.configData.curveTolerance * scale
+    const raw = getNestWasm().offset_polygon_wasm(
+      this.flattenPolygon(polygon),
+      offset,
+      this.configData.curveTolerance
     );
-
-    const cleanDist = 0.5 * this.configData.curveTolerance * scale;
-    return newpaths.map(np => {
-      const cleaned = clipper.cleanPolygon(np, cleanDist);
-      return this.clipperToSvg(cleaned && cleaned.length >= 3 ? cleaned : np);
-    });
+    const count = raw[0];
+    const result: Polygon[] = new Array(count);
+    let off = 1;
+    for (let i = 0; i < count; i++) {
+      const len = raw[off++];
+      result[i] = this.unflattenPolygon(raw, off, len);
+      off += len * 2;
+    }
+    return result;
   }
 
   cleanPolygon(polygon: Polygon): Polygon | null {
-    const p = this.svgToClipper(polygon);
-    const simple = clipper.simplifyPolygon(p, clipper.PolyFillType.NonZero);
-
-    if (!simple || simple.length === 0) {
-      return null;
-    }
-
-    let biggest = simple[0];
-    let biggestarea = Math.abs(clipper.area(biggest));
-    for (let i = 1; i < simple.length; i++) {
-      const area = Math.abs(clipper.area(simple[i]));
-      if (area > biggestarea) {
-        biggest = simple[i];
-        biggestarea = area;
-      }
-    }
-
-    const clean = clipper.cleanPolygon(biggest, this.configData.curveTolerance * this.configData.clipperScale);
-
-    if (!clean || clean.length === 0) {
-      return null;
-    }
-
-    return this.clipperToSvg(clean);
-  }
-
-  svgToClipper(polygon: Polygon): Point[] {
-    const clip = polygon.map(pt => ({ X: pt.X, Y: pt.Y }));
-    clipper.scaleUpPath(clip, this.configData.clipperScale);
-    return clip;
-  }
-
-  clipperToSvg(polygon: Point[]): Polygon {
-    const invScale = 1 / this.configData.clipperScale;
-    return polygon.map(pt => ({ X: pt.X * invScale, Y: pt.Y * invScale })) as Polygon;
+    const flat = getNestWasm().clean_polygon_wasm(
+      this.flattenPolygon(polygon),
+      this.configData.curveTolerance
+    );
+    return flat.length >= 6 ? this.unflattenPolygon(flat) : null;
   }
 
   applyPlacement(placement: Placement[][]): SVGSVGElement[] {
@@ -916,9 +905,9 @@ export class SvgNest {
     this.activeTasks = 0;
     this.workers.forEach(w => w.terminate());
     this.workers = [];
-    if (this.wasmWorkerPool) {
-      this.wasmWorkerPool.terminate();
-      this.wasmWorkerPool = null;
+    if (this.GA) {
+      this.GA.free();
+      this.GA = null;
     }
   }
 }

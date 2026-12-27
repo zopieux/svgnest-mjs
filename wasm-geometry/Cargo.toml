@@ -13,13 +13,9 @@ default = ["console_error_panic_hook"]
 wasm-bindgen = "0.2"
 js-sys = "0.3"
 console_error_panic_hook = { version = "0.1", optional = true }
-# Pure Rust polygon clipping
-i_overlay = "1.7"
-serde = { version = "1.0", features = ["derive"] }
-serde-wasm-bindgen = "0.6"
-getrandom = { version = "0.2", features = ["js"] }
-rand = "0.8"
-web-sys = { version = "0.3.85", features = ["Window", "Performance"] }
+i_overlay = { version = "1.7", default-features = false }
+i_float = "1.6"
+i_shape = "1.6"
 
 [profile.release]
 opt-level = 3

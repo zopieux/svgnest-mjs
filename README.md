@@ -1,11 +1,11 @@
 # SVGNest
 
-A modern ES module for irregular shape nesting using a genetic algorithm. Based on the original [SVGNest by Jack000](https://github.com/Jack000/SVGnest).
+A modern ES module for irregular 2D shape nesting using a genetic algorithm, based on [SVGNest by Jack000](https://github.com/Jack000/SVGnest).
 
-Now with **WebAssembly-accelerated** polygon clipping and NFP calculation for ~3-7x faster performance.
+The entire nesting engine — polygon cleaning & offsetting, exact integer Minkowski sums & hole IFPs, placement, and the genetic algorithm — runs in **100% safe Rust compiled to WebAssembly** (`i_overlay`) across persistent Web Workers. `js-angusj-clipper` is removed, leaving a self-contained browser bundle (`svgpath` bundled, `web-worker` stubbed).
 
 ```shell
-$ yarn add svgnest-mjs
+yarn add svgnest-mjs
 ```
 
 ## Usage
@@ -13,105 +13,78 @@ $ yarn add svgnest-mjs
 ```javascript
 import SvgNest, { initClipper } from 'svgnest-mjs';
 
-// Initialize the WASM clipper library (required once, before first use)
+// Initialize the embedded Rust/WASM engine once before first use.
+// Exported as `initClipper` for backward compatibility.
 await initClipper();
 
 const nest = new SvgNest();
 
-// 1. Load your SVG
 const root = nest.parseSvg(svgString);
-
-// 2. Select the container (bin) element
 const bin = root.querySelector('#bin');
 nest.setBin(bin);
 
-// 3. Configure (optional)
 nest.config({
   spacing: 10,
   rotations: 4,
-  populationSize: 10
+  populationSize: 10,
+  useHoles: true,
 });
 
-// 4. Start nesting
 nest.start(
-  (progress) => console.log(`NFP Progress: ${progress * 100}%`),
+  (progress) => console.log(`NFP Progress: ${(progress * 100).toFixed(0)}%`),
   (svgList, efficiency, placedCount, totalCount) => {
     if (svgList) {
-      console.log(`Placed ${placedCount}/${totalCount} at ${efficiency * 100}% efficiency`);
+      console.log(`Placed ${placedCount}/${totalCount} at ${(efficiency * 100).toFixed(1)}% efficiency`);
       document.body.appendChild(svgList[0]);
     }
   }
 );
 
-// 5. Stop when satisfied
+// Stop when satisfied
 // nest.stop();
 ```
-
-## WASM Acceleration (Experimental)
-
-For maximum performance, you can enable WASM-based NFP (No-Fit Polygon) calculation using Rust's `i_overlay` library:
-
-```javascript
-import SvgNest, { initClipper } from 'svgnest-mjs';
-
-await initClipper();
-
-const nest = new SvgNest();
-nest.parseSvg(svgString);
-nest.setBin(bin);
-
-// Enable WASM NFP workers
-nest.config({
-  spacing: 10,
-  rotations: 4,
-  useWasm: true,  // Enable WASM-based NFP calculation
-  // wasmUrl: '/path/to/svgnest_wasm_bg.wasm',  // Optional: custom WASM URL
-  // wasmWorkerUrl: '/path/to/wasm-nfp-worker.js',  // Optional: custom worker URL
-});
-
-nest.start(progressCallback, displayCallback);
-```
-
-### WASM Performance Benefits
-
-| Feature | JS Implementation | WASM Implementation | Speedup |
-|---------|------------------|--------------------|---------|
-| NFP Calculation | Baseline | i_overlay (Rust) | ~6.9x faster |
-| Boolean Operations | js-angusj-clipper | i_overlay | ~same |
-| Parallel Workers | 8 JS workers | 8 WASM workers | ~6.9x faster per worker |
-
-The WASM implementation uses:
-- **i_overlay**: Pure Rust polygon clipping library with bulk operations
-- **Parallel workers**: Each worker loads its own WASM instance for embarrassingly parallel NFP computation
 
 ## Configuration Options
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `spacing` | number | 0 | Space between parts (in SVG units) |
-| `rotations` | number | 4 | Number of rotation angles to try (360/n) |
-| `populationSize` | number | 10 | Genetic algorithm population size |
-| `mutationRate` | number | 10 | Mutation rate (0-100) |
-| `useHoles` | boolean | false | Allow placing parts in holes |
-| `exploreConcave` | boolean | false | More accurate but slower for concave shapes |
-| `useWasm` | boolean | false | Use WASM-based NFP calculation |
-| `wasmUrl` | string | null | Custom WASM file URL |
-| `wasmWorkerUrl` | string | null | Custom WASM worker URL |
+| `spacing` | `number` | `0` | Space between parts (in SVG units) |
+| `curveTolerance` | `number` | `0.3` | Curve linearization and polygon cleaning tolerance |
+| `rotations` | `number` | `4` | Number of rotation angles to try (`360 / n`) |
+| `populationSize` | `number` | `10` | Genetic algorithm population size |
+| `mutationRate` | `number` | `10` | Mutation rate (`0–100`) |
+| `useHoles` | `boolean` | `false` | Allow placing parts inside holes |
+| `exploreConcave` | `boolean` | `false` | Enable concave exploration flag passed to the engine |
+| `workerUrl` | `string \| null` | `null` | Optional custom URL for `dist/worker.js` |
+| `clipperScale` | `number` | `10000000` | Retained for API compatibility (the Rust engine scales coordinates automatically) |
 
-## Performance
+## Performance & Footprint
 
-This version uses [js-angusj-clipper](https://github.com/xaviergonz/js-angusj-clipper) (WebAssembly) for polygon clipping operations, providing approximately **2.8x faster** nesting compared to the pure JavaScript implementation.
+Measured across 3 deterministic seeds (`useHoles: true`, `rotations: 4`, `populationSize: 10`, `spacing: 0`, 28 evaluations / 3 generations):
 
-With `useWasm: true`, NFP calculations are performed in Rust via WebAssembly, providing an additional **6.9x speedup** for NFP generation.
+| Workload | Baseline JS+Clipper (`tGen3`) | Rust/WASM (`tGen3`) | Speedup | Stock Width | Max OOB / Overlap |
+|----------|------------------------------:|--------------------:|--------:|------------:|------------------:|
+| `tests/letters.svg` (87 parts, 31 holes) | 5,814.7 ms | **606.0 ms** | **9.6×** | 123.79 → **120.72** | `0` / `0` |
+| `tests/stress.svg` (142 parts, 2 bins) | 5,849.6 ms | **314.0 ms** | **18.6×** | 400.66 → **390.43** | `0` / `0` |
 
-## Building the WASM Module
+Over a 5-second wallclock budget (`useHoles: true`, `spacing: 0`):
+- `letters.svg`: ~307 evals, stock width `113.07` (`70.40%` stock area efficiency; best seed `111.99` / `71.07%`)
+- `stress.svg`: ~289 evals, stock width `383.33` (`82.86%` stock area efficiency; best seed `382.41` / `83.06%`)
 
-If you need to rebuild the WASM module:
+Bundle sizes after dropping `js-angusj-clipper`:
+- `dist/svgnest.mjs`: **505 KB** (down from 1.7 MB, ~70% smaller)
+- `dist/worker.js`: **420 KB**
+- `wasm-geometry/pkg/svgnest_wasm_bg.wasm`: **302 KB**
+
+## Building
+
+This project uses a Nix flake for reproducible tooling (Node/Yarn, Rust `wasm32-unknown-unknown`, `wasm-bindgen-cli`, and `binaryen` `wasm-opt`). `tools/build.js` automatically compiles and optimizes the Rust WASM crate when needed:
 
 ```shell
-cd wasm-geometry
-wasm-pack build --target web --release
+nix develop --command yarn build
+nix develop --command yarn test
 ```
 
 ## License
+
 MIT

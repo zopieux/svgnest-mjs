@@ -1,307 +1,379 @@
-//! No-Fit Polygon calculation
-
-use crate::geometry::*;
-use crate::{Point, Polygon};
+use crate::geom::*;
+use i_float::int::point::IntPoint;
+use i_overlay::core::fill_rule::FillRule;
+use i_overlay::core::overlay::{Overlay, ShapeType};
+use i_overlay::core::overlay_rule::OverlayRule;
+use i_overlay::core::solver::{Precision, Solver, Strategy};
 use std::collections::HashMap;
 
-/// Calculate Minkowski difference using manual algorithm
-/// This computes the NFP for placement (where B can touch A from outside)
-pub fn minkowski_difference(a: &[Point], b: &[Point]) -> Option<Vec<Vec<Point>>> {
-    if a.len() < 3 || b.len() < 3 {
-        return None;
+pub type NfpCache = HashMap<u64, Vec<Vec<IntPoint>>>;
+
+#[inline(always)]
+pub fn overlay_solver() -> Solver {
+    Solver {
+        strategy: Strategy::Auto,
+        precision: Precision::HIGH,
+        multithreading: None,
     }
-    
-    // Negate B
-    let b_neg: Vec<Point> = b.iter().map(|p| Point::new(-p.x, -p.y)).collect();
-    
-    // For convex polygons, we can compute Minkowski sum directly
-    let nfp = minkowski_sum_convex(a, &b_neg);
-    
-    // Translate by B[0] reference point
-    let b0 = b[0];
-    let result: Vec<Point> = nfp.iter().map(|p| Point::new(p.x + b0.x, p.y + b0.y)).collect();
-    
-    Some(vec![result])
 }
 
-/// Simple Minkowski sum for convex-ish polygons using edge merging
-fn minkowski_sum_convex(a: &[Point], b: &[Point]) -> Vec<Point> {
-    // Find starting points (bottom-left of each)
-    let a_start = a.iter().enumerate()
-        .min_by(|(_, p1), (_, p2)| {
-            p1.y.partial_cmp(&p2.y).unwrap_or(std::cmp::Ordering::Equal)
-                .then(p1.x.partial_cmp(&p2.x).unwrap_or(std::cmp::Ordering::Equal))
-        }).map(|(i, _)| i).unwrap_or(0);
-    
-    let b_start = b.iter().enumerate()
-        .min_by(|(_, p1), (_, p2)| {
-            p1.y.partial_cmp(&p2.y).unwrap_or(std::cmp::Ordering::Equal)
-                .then(p1.x.partial_cmp(&p2.x).unwrap_or(std::cmp::Ordering::Equal))
-        }).map(|(i, _)| i).unwrap_or(0);
-    
-    // Edge vectors from A
-    fn get_edge_vectors(poly: &[Point], start: usize) -> Vec<(Point, f64)> {
-        let n = poly.len();
-        let mut edges = Vec::with_capacity(n);
-        for i in 0..n {
-            let idx = (start + i) % n;
-            let next = (start + i + 1) % n;
-            let dx = poly[next].x - poly[idx].x;
-            let dy = poly[next].y - poly[idx].y;
-            let angle = dy.atan2(dx);
-            edges.push((Point::new(dx, dy), angle));
+#[inline(always)]
+pub fn make_nfp_key(inside: bool, a: u32, b: u32, rot_idx: u16) -> u64 {
+    ((inside as u64) << 63) | ((a as u64) << 32) | ((b as u64) << 12) | (rot_idx as u64)
+}
+
+#[inline(always)]
+pub fn norm_rot(diff: i32, num_rot: i32) -> u16 {
+    let n = num_rot.max(1);
+    (((diff % n) + n) % n) as u16
+}
+
+#[inline(always)]
+pub fn resolve_canonical_pair(
+    shape_ids: &[u32],
+    has_holes: &[bool],
+    a: (usize, u16),
+    b: (usize, u16),
+    num_rot: usize,
+    use_holes: bool,
+) -> (u64, u32, u32, u16, u16, i32) {
+    let (id_a, r_a) = a;
+    let (id_b, r_b) = b;
+    let s_a = shape_ids[id_a];
+    let s_b = shape_ids[id_b];
+    let can_flip = !use_holes || (!has_holes[s_a as usize] && !has_holes[s_b as usize]);
+    let rel_rot = norm_rot(r_b as i32 - r_a as i32, num_rot as i32);
+    let rev_rot = norm_rot(r_a as i32 - r_b as i32, num_rot as i32);
+    let flipped = can_flip && (s_b < s_a || (s_a == s_b && rev_rot < rel_rot));
+    let (c_a, c_b, c_rot, rot, sign) = if flipped {
+        (s_b, s_a, rev_rot, r_b, -1)
+    } else {
+        (s_a, s_b, rel_rot, r_a, 1)
+    };
+    (make_nfp_key(false, c_a, c_b, c_rot), c_a, c_b, c_rot, rot, sign)
+}
+
+#[inline(always)]
+fn lowest_left_idx(pts: &[IntPoint]) -> usize {
+    let mut best = 0;
+    for i in 1..pts.len() {
+        if pts[i].y < pts[best].y || (pts[i].y == pts[best].y && pts[i].x < pts[best].x) {
+            best = i;
         }
-        edges
     }
-    
-    let a_edges = get_edge_vectors(a, a_start);
-    let b_edges = get_edge_vectors(b, b_start);
-    
-    // Merge edges by angle
-    let mut all_edges: Vec<(Point, f64)> = a_edges.into_iter().chain(b_edges.into_iter()).collect();
-    all_edges.sort_by(|e1, e2| e1.1.partial_cmp(&e2.1).unwrap_or(std::cmp::Ordering::Equal));
-    
-    // Build result polygon
-    let start_point = Point::new(
-        a[a_start].x + b[b_start].x,
-        a[a_start].y + b[b_start].y,
+    best
+}
+
+#[inline(always)]
+fn upper_half(dx: i64, dy: i64) -> bool {
+    dy > 0 || (dy == 0 && dx > 0)
+}
+
+/// Exact integer Minkowski sum of two CCW convex polygons (or a 2-vertex segment).
+pub fn convex_minkowski_sum_ccw(a: &[IntPoint], b: &[IntPoint]) -> Vec<IntPoint> {
+    let na = a.len();
+    let nb = b.len();
+    if na < 2 || nb < 2 {
+        return vec![];
+    }
+    let sa = lowest_left_idx(a);
+    let sb = lowest_left_idx(b);
+    let mut out = Vec::with_capacity(na + nb);
+    let mut ia = 0usize;
+    let mut ib = 0usize;
+
+    while ia < na || ib < nb {
+        let pa = a[(sa + ia) % na];
+        let pb = b[(sb + ib) % nb];
+        let pt = IntPoint::new(pa.x + pb.x, pa.y + pb.y);
+        if out.last() != Some(&pt) {
+            out.push(pt);
+        }
+        if ia == na {
+            ib += 1;
+            continue;
+        }
+        if ib == nb {
+            ia += 1;
+            continue;
+        }
+        let pa_n = a[(sa + ia + 1) % na];
+        let pb_n = b[(sb + ib + 1) % nb];
+        let eax = pa_n.x as i64 - pa.x as i64;
+        let eay = pa_n.y as i64 - pa.y as i64;
+        let ebx = pb_n.x as i64 - pb.x as i64;
+        let eby = pb_n.y as i64 - pb.y as i64;
+        let ua = upper_half(eax, eay);
+        let ub = upper_half(ebx, eby);
+        if ua != ub {
+            if ua {
+                ia += 1;
+            } else {
+                ib += 1;
+            }
+        } else {
+            let cross = cross_vecs(eax, eay, ebx, eby);
+            if cross > 0 {
+                ia += 1;
+            } else if cross < 0 {
+                ib += 1;
+            } else {
+                ia += 1;
+                ib += 1;
+            }
+        }
+    }
+    clean_int_ring(&out)
+}
+
+pub fn nfp_rect_inside(a: &[IntPoint], b: &[IntPoint], b0: IntPoint) -> Option<Vec<IntPoint>> {
+    let (axmin, axmax, aymin, aymax) = bounds_int(a)?;
+    let (bxmin, bxmax, bymin, bymax) = bounds_int(b)?;
+    let aw = axmax as i64 - axmin as i64;
+    let ah = aymax as i64 - aymin as i64;
+    let bw = bxmax as i64 - bxmin as i64;
+    let bh = bymax as i64 - bymin as i64;
+    if bw >= aw || bh >= ah {
+        return None;
+    }
+    let x0 = (axmin as i64 - bxmin as i64 + b0.x as i64) as i32;
+    let x1 = (axmax as i64 - bw - bxmin as i64 + b0.x as i64) as i32;
+    let y0 = (aymin as i64 - bymin as i64 + b0.y as i64) as i32;
+    let y1 = (aymax as i64 - bh - bymin as i64 + b0.y as i64) as i32;
+    Some(ensure_cw(vec![
+        IntPoint::new(x0, y0),
+        IntPoint::new(x0, y1),
+        IntPoint::new(x1, y1),
+        IntPoint::new(x1, y0),
+    ]))
+}
+
+pub fn nfp_rect_outside(a: &[IntPoint], b: &[IntPoint], b0: IntPoint) -> Option<Vec<IntPoint>> {
+    let (axmin, axmax, aymin, aymax) = bounds_int(a)?;
+    let (bxmin, bxmax, bymin, bymax) = bounds_int(b)?;
+    let x0 = (axmin as i64 - bxmax as i64 + b0.x as i64) as i32;
+    let x1 = (axmax as i64 - bxmin as i64 + b0.x as i64) as i32;
+    let y0 = (aymin as i64 - bymax as i64 + b0.y as i64) as i32;
+    let y1 = (aymax as i64 - bymin as i64 + b0.y as i64) as i32;
+    Some(ensure_cw(vec![
+        IntPoint::new(x0, y0),
+        IntPoint::new(x0, y1),
+        IntPoint::new(x1, y1),
+        IntPoint::new(x1, y0),
+    ]))
+}
+
+fn shift_ring(pts: &mut [IntPoint], dx: i32, dy: i32) {
+    for p in pts {
+        p.x += dx;
+        p.y += dy;
+    }
+}
+
+/// Returns outer NFP contours CW (unsafe_area > 0) and optional internal holes CCW.
+pub fn minkowski_diff_int(
+    a_pieces_ccw: &[Vec<IntPoint>],
+    b_neg_pieces_ccw: &[Vec<IntPoint>],
+    b0: IntPoint,
+    explore_concave: bool,
+) -> Vec<Vec<IntPoint>> {
+    if a_pieces_ccw.is_empty() || b_neg_pieces_ccw.is_empty() {
+        return vec![];
+    }
+    if a_pieces_ccw.len() == 1 && b_neg_pieces_ccw.len() == 1 {
+        let mut ring = convex_minkowski_sum_ccw(&a_pieces_ccw[0], &b_neg_pieces_ccw[0]);
+        if ring.len() < 3 {
+            return vec![];
+        }
+        shift_ring(&mut ring, b0.x, b0.y);
+        return vec![ensure_cw(ring)];
+    }
+
+    let mut overlay = Overlay::new(a_pieces_ccw.len() * b_neg_pieces_ccw.len() * 8);
+    for pa in a_pieces_ccw {
+        for pb in b_neg_pieces_ccw {
+            let mut sum = convex_minkowski_sum_ccw(pa, pb);
+            if sum.len() >= 3 && signed_area_2x(&sum) != 0 {
+                shift_ring(&mut sum, b0.x, b0.y);
+                let cw = ensure_cw(sum);
+                overlay.add_contour(&cw, ShapeType::Subject);
+            }
+        }
+    }
+
+    let shapes = overlay.overlay_with_min_area_and_solver(
+        OverlayRule::Union,
+        FillRule::NonZero,
+        0,
+        overlay_solver(),
     );
-    
-    let mut result = vec![start_point];
-    let mut current = start_point;
-    
-    for (edge, _) in all_edges {
-        current = Point::new(current.x + edge.x, current.y + edge.y);
-        result.push(current);
+    if shapes.is_empty() {
+        return vec![];
     }
-    
-    // Remove last point if it's same as first (closed polygon)
-    if result.len() > 1 {
-        let first = result[0];
-        let last = result[result.len() - 1];
-        if almost_equal(first.x, last.x) && almost_equal(first.y, last.y) {
-            result.pop();
+
+    let mut best_idx = 0;
+    let mut best_area = 0i128;
+    for (i, shape) in shapes.iter().enumerate() {
+        if let Some(outer) = shape.first() {
+            let area = signed_area_2x(outer).abs();
+            if i == 0 || area > best_area {
+                best_idx = i;
+                best_area = area;
+            }
         }
     }
-    
+
+    let mut result = Vec::new();
+    let best = &shapes[best_idx];
+    if let Some(outer) = best.first() {
+        if outer.len() >= 3 {
+            result.push(ensure_cw(outer.clone()));
+        }
+    }
+    if explore_concave {
+        for hole in best.iter().skip(1) {
+            if hole.len() >= 3 {
+                result.push(ensure_ccw(hole.clone()));
+            }
+        }
+    }
     result
 }
 
-/// Fast NFP for two axis-aligned rectangles (inside case)
-pub fn nfp_rect_inside(a: &[Point], b: &[Point]) -> Option<Vec<Vec<Point>>> {
-    let (a_xmin, a_ymin, a_w, a_h) = get_bounds(a)?;
-    let (b_xmin, b_ymin, b_w, b_h) = get_bounds(b)?;
-    
-    // B must fit inside A
-    if b_w > a_w || b_h > a_h {
-        return None;
+/// Computes exact IFP for placing B inside `container_ring`.
+/// When `as_hole` is true, returns CCW rings to carve allowed space out of a CW outer NFP.
+pub fn inner_fit_polygon_int(
+    container_ring: &[IntPoint],
+    b_ring: &[IntPoint],
+    b0: IntPoint,
+    b_neg_shifted_pieces_ccw: &[Vec<IntPoint>],
+    rect_tol: i32,
+    as_hole: bool,
+) -> Vec<Vec<IntPoint>> {
+    if container_ring.len() < 3 || b_ring.len() < 3 {
+        return vec![];
     }
-    
-    let b0 = b[0];
-    let nfp = vec![
-        Point::new(a_xmin - b_xmin + b0.x, a_ymin - b_ymin + b0.y),
-        Point::new(a_xmin + a_w - b_w - b_xmin + b0.x, a_ymin - b_ymin + b0.y),
-        Point::new(a_xmin + a_w - b_w - b_xmin + b0.x, a_ymin + a_h - b_h - b_ymin + b0.y),
-        Point::new(a_xmin - b_xmin + b0.x, a_ymin + a_h - b_h - b_ymin + b0.y),
-    ];
-    
-    Some(vec![nfp])
-}
+    let container_cw = ensure_cw(clean_int_ring(container_ring));
+    if container_cw.len() < 3 {
+        return vec![];
+    }
 
-/// Fast NFP for two axis-aligned rectangles (outside case)
-pub fn nfp_rect_outside(a: &[Point], b: &[Point]) -> Option<Vec<Vec<Point>>> {
-    let (a_xmin, a_ymin, a_w, a_h) = get_bounds(a)?;
-    let (b_xmin, b_ymin, b_w, b_h) = get_bounds(b)?;
-    
-    let b0 = b[0];
-    let nfp = vec![
-        Point::new(a_xmin - b_w + b0.x - b_xmin, a_ymin - b_h + b0.y - b_ymin),
-        Point::new(a_xmin + a_w + b0.x - b_xmin, a_ymin - b_h + b0.y - b_ymin),
-        Point::new(a_xmin + a_w + b0.x - b_xmin, a_ymin + a_h + b0.y - b_ymin),
-        Point::new(a_xmin - b_w + b0.x - b_xmin, a_ymin + a_h + b0.y - b_ymin),
-    ];
-    
-    Some(vec![nfp])
-}
+    if is_rectangle_int(&container_cw, rect_tol) {
+        return match nfp_rect_inside(&container_cw, b_ring, b0) {
+            Some(r) => vec![if as_hole { ensure_ccw(r) } else { ensure_cw(r) }],
+            None => vec![],
+        };
+    }
 
-/// NFP cache key
-#[derive(Clone, Debug, Hash, Eq, PartialEq)]
-pub struct NfpKey {
-    pub a_id: i32,
-    pub b_id: i32,
-    pub inside: bool,
-    pub a_rotation: i32, // degrees as int for hashing
-    pub b_rotation: i32,
-}
+    let Some((cxmin, cxmax, cymin, cymax)) = bounds_int(&container_cw) else {
+        return vec![];
+    };
+    let Some((bxmin, bxmax, bymin, bymax)) = bounds_int(b_ring) else {
+        return vec![];
+    };
+    if (bxmax as i64 - bxmin as i64) >= (cxmax as i64 - cxmin as i64)
+        || (bymax as i64 - bymin as i64) >= (cymax as i64 - cymin as i64)
+    {
+        return vec![];
+    }
 
-impl NfpKey {
-    pub fn new(a_id: i32, b_id: i32, inside: bool, a_rot: f64, b_rot: f64) -> Self {
-        Self {
-            a_id,
-            b_id,
-            inside,
-            a_rotation: a_rot as i32,
-            b_rotation: b_rot as i32,
+    let mut overlay = Overlay::new(container_cw.len() * b_neg_shifted_pieces_ccw.len() * 8);
+    overlay.add_contour(&container_cw, ShapeType::Subject);
+    let n = container_cw.len();
+    for i in 0..n {
+        let u = container_cw[i];
+        let v = container_cw[(i + 1) % n];
+        if u == v {
+            continue;
+        }
+        let seg = [u, v];
+        for piece in b_neg_shifted_pieces_ccw {
+            let swept = convex_minkowski_sum_ccw(piece, &seg);
+            if swept.len() >= 3 && signed_area_2x(&swept) != 0 {
+                let cw = ensure_cw(swept);
+                overlay.add_contour(&cw, ShapeType::Clip);
+            }
         }
     }
-    
-    pub fn to_string_key(&self) -> String {
-        format!("{}|{}|{}|{}|{}", self.a_id, self.b_id, self.inside as i32, self.a_rotation, self.b_rotation)
+
+    let shapes = overlay.overlay_with_min_area_and_solver(
+        OverlayRule::Difference,
+        FillRule::NonZero,
+        0,
+        overlay_solver(),
+    );
+    let mut out = Vec::new();
+    for shape in shapes {
+        if let Some(outer) = shape.first() {
+            if outer.len() >= 3 && signed_area_2x(outer) != 0 {
+                out.push(if as_hole {
+                    ensure_ccw(outer.clone())
+                } else {
+                    ensure_cw(outer.clone())
+                });
+            }
+        }
     }
+    out
 }
 
-/// Calculate NFP for a pair of polygons
-pub fn calculate_nfp(
-    a: &[Point],
-    b: &[Point],
-    inside: bool,
-    _explore_concave: bool,
-) -> Option<Vec<Vec<Point>>> {
-    if a.len() < 3 || b.len() < 3 {
-        return None;
+pub fn pack_nfp_entries(entries: &[(u64, &[Vec<IntPoint>])]) -> Vec<i32> {
+    let mut total = 1usize;
+    for (_, polys) in entries {
+        total += 3;
+        for p in *polys {
+            total += 1 + p.len() * 2;
+        }
     }
-    
-    if inside {
-        // Inside case - where can B be placed inside A?
-        if is_rectangle(a, 0.001) {
-            let nfp = nfp_rect_inside(a, b)?;
-            // Ensure correct winding for inside NFP
-            let result: Vec<Vec<Point>> = nfp.into_iter().map(|mut n| {
-                if polygon_area(&n) > 0.0 {
-                    n.reverse();
+    let mut out = Vec::with_capacity(total);
+    out.push(entries.len() as i32);
+    for &(key, polys) in entries {
+        out.push(key as u32 as i32);
+        out.push((key >> 32) as u32 as i32);
+        out.push(polys.len() as i32);
+        for p in polys {
+            out.push(p.len() as i32);
+            for pt in p {
+                out.push(pt.x);
+                out.push(pt.y);
+            }
+        }
+    }
+    out
+}
+
+pub fn unpack_nfp_entries(packed: &[i32], cache: &mut NfpCache) {
+    if packed.is_empty() {
+        return;
+    }
+    let count = packed[0] as usize;
+    let mut off = 1usize;
+    for _ in 0..count {
+        if off + 3 > packed.len() {
+            break;
+        }
+        let lo = packed[off] as u32 as u64;
+        let hi = packed[off + 1] as u32 as u64;
+        let key = lo | (hi << 32);
+        let poly_count = packed[off + 2] as usize;
+        off += 3;
+        let mut polys = Vec::with_capacity(poly_count);
+        for _ in 0..poly_count {
+            if off >= packed.len() {
+                break;
+            }
+            let v_len = packed[off] as usize;
+            off += 1;
+            let mut pts = Vec::with_capacity(v_len);
+            for _ in 0..v_len {
+                if off + 2 > packed.len() {
+                    break;
                 }
-                n
-            }).collect();
-            return Some(result);
-        }
-        
-        // Fallback to rectangle for inside
-        nfp_rect_inside(a, b)
-    } else {
-        // Outside case - where can B be placed touching A from outside?
-        if is_rectangle(a, 0.001) && is_rectangle(b, 0.001) {
-            let nfp = nfp_rect_outside(a, b)?;
-            let result: Vec<Vec<Point>> = nfp.into_iter().map(|mut n| {
-                if polygon_area(&n) > 0.0 {
-                    n.reverse();
-                }
-                n
-            }).collect();
-            return Some(result);
-        }
-        
-        // Use Minkowski difference for general case
-        let nfp = minkowski_difference(a, b)?;
-        
-        // Validate NFP
-        let a_area = polygon_area(a).abs();
-        let mut valid: Vec<Vec<Point>> = vec![];
-        
-        for mut n in nfp {
-            let n_area = polygon_area(&n).abs();
-            if n_area < a_area {
-                continue;
+                pts.push(IntPoint::new(packed[off], packed[off + 1]));
+                off += 2;
             }
-            if polygon_area(&n) > 0.0 {
-                n.reverse();
-            }
-            valid.push(n);
+            polys.push(pts);
         }
-        
-        if valid.is_empty() {
-            None
-        } else {
-            Some(valid)
-        }
+        cache.entry(key).or_insert(polys);
     }
-}
-
-/// NFP cache type
-pub type NfpCache = HashMap<String, Vec<Vec<Point>>>;
-
-/// Build NFP cache for bin-part pairs only (lazy compute part-part NFPs)
-pub fn build_nfp_cache(
-    bin: &Polygon,
-    parts: &[Polygon],
-    rotations: &[f64],
-    explore_concave: bool,
-) -> NfpCache {
-    let mut cache = NfpCache::new();
-    
-    // Bin NFPs (inside) - always needed
-    for (i, part) in parts.iter().enumerate() {
-        for &rot in rotations {
-            let rotated = rotate_polygon(&part.points, rot);
-            let key = NfpKey::new(-1, part.id.unwrap_or(i as i32), true, 0.0, rot);
-            
-            if let Some(nfp) = calculate_nfp(&bin.points, &rotated, true, explore_concave) {
-                cache.insert(key.to_string_key(), nfp);
-            }
-        }
-    }
-    
-    // Part-part NFPs (outside) - compute all since we need them for placement
-    // Optimize by only computing unique pairs (a,b) where a <= b
-    // and using symmetry for (b,a)
-    for (i, part_a) in parts.iter().enumerate() {
-        for (j, part_b) in parts.iter().enumerate() {
-            for &rot_a in rotations {
-                for &rot_b in rotations {
-                    let key = NfpKey::new(
-                        part_a.id.unwrap_or(i as i32),
-                        part_b.id.unwrap_or(j as i32),
-                        false,
-                        rot_a,
-                        rot_b,
-                    );
-                    
-                    // Skip if already computed
-                    if cache.contains_key(&key.to_string_key()) {
-                        continue;
-                    }
-                    
-                    let a_rotated = rotate_polygon(&part_a.points, rot_a);
-                    let b_rotated = rotate_polygon(&part_b.points, rot_b);
-                    
-                    if let Some(nfp) = calculate_nfp(&a_rotated, &b_rotated, false, explore_concave) {
-                        cache.insert(key.to_string_key(), nfp);
-                    }
-                }
-            }
-        }
-    }
-    
-    cache
-}
-
-/// Pair of polygons for batch NFP calculation
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct NfpPair {
-    pub a: Vec<Point>,
-    pub b: Vec<Point>,
-    pub inside: bool,
-    pub key: String,
-}
-
-/// Result of batch NFP calculation
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct NfpBatchResult {
-    pub key: String,
-    pub nfp: Option<Vec<Vec<Point>>>,
-}
-
-use serde::{Deserialize, Serialize};
-
-/// Calculate NFPs for a batch of pairs - for use in parallel workers
-pub fn calculate_nfp_batch(pairs: &[NfpPair], explore_concave: bool) -> Vec<NfpBatchResult> {
-    pairs
-        .iter()
-        .map(|pair| {
-            let nfp = calculate_nfp(&pair.a, &pair.b, pair.inside, explore_concave);
-            NfpBatchResult {
-                key: pair.key.clone(),
-                nfp,
-            }
-        })
-        .collect()
 }

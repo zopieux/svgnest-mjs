@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html>
 <head>
-    <title>SVGNest Benchmark - JS vs WASM Workers</title>
+    <title>SVGNest Chrome Harness — Full Rust/WASM Engine</title>
     <style>
         body {
             font-family: system-ui, sans-serif;
@@ -9,22 +9,11 @@
             margin: 20px auto;
             padding: 20px;
         }
-        .result {
-            margin: 10px 0;
-            padding: 15px;
-            background: #f5f5f5;
-            border-radius: 8px;
-        }
-        .result h3 { margin-top: 0; }
         button {
-            padding: 12px 24px;
-            font-size: 16px;
-            margin: 5px;
+            padding: 10px 20px;
+            font-size: 15px;
+            margin: 4px;
             cursor: pointer;
-        }
-        button:disabled {
-            opacity: 0.5;
-            cursor: not-allowed;
         }
         #log {
             font-family: monospace;
@@ -33,178 +22,170 @@
             padding: 15px;
             border-radius: 8px;
             white-space: pre-wrap;
-            max-height: 400px;
-            overflow-y: auto;
+            min-height: 240px;
         }
-        .summary {
-            font-size: 1.2em;
-            font-weight: bold;
-            padding: 20px;
-            background: #e8f5e9;
-            border-radius: 8px;
-            margin-top: 20px;
+        table {
+            border-collapse: collapse;
+            width: 100%;
+            margin-top: 16px;
+        }
+        th, td {
+            border: 1px solid #ccc;
+            padding: 8px 10px;
+            text-align: right;
+        }
+        th:first-child, td:first-child {
+            text-align: left;
         }
     </style>
 </head>
 <body>
-    <h1>SVGNest Benchmark</h1>
-    <p>Testing stress.svg (142 parts) with JS Workers vs WASM Workers</p>
-    
+    <h1>SVGNest Chrome Harness (Rust/WASM Workers)</h1>
+    <p>Benchmarks <code>letters.svg</code> and <code>stress.svg</code> (useHoles: true, 4 rotations, 28 evals = 3 generations) using <code>dist/svgnest.mjs</code> + <code>dist/worker.js</code>.</p>
     <div>
-        <button id="runJS" onclick="runBenchmark(false)">Run JS Workers</button>
-        <button id="runWASM" onclick="runBenchmark(true)">Run WASM Workers</button>
-        <button id="runBoth" onclick="runBothBenchmarks()">Run Both (Compare)</button>
+        <button id="runAll">Run Benchmarks</button>
     </div>
-    
-    <div id="log">Ready. Click a button to start benchmark.</div>
-    
-    <div id="summary" class="summary" style="display:none"></div>
-    
+    <pre id="log">Initializing...</pre>
+    <table id="results" style="display:none">
+        <thead>
+            <tr>
+                <th>Workload</th>
+                <th>Placed</th>
+                <th>Bins</th>
+                <th>tFirst (ms)</th>
+                <th>tGen1 (ms)</th>
+                <th>tGen3 (ms)</th>
+                <th>Stock Width</th>
+                <th>Bin Eff (%)</th>
+            </tr>
+        </thead>
+        <tbody></tbody>
+    </table>
+
     <script type="module">
-        // Use source files directly with Vite
-        import SvgNest from '../src/svgnest.ts';
-        import { initClipper } from '../src/util/clipper.ts';
-        
+        import SvgNest, { initClipper } from '../dist/svgnest.mjs';
+
         const logEl = document.getElementById('log');
-        const summaryEl = document.getElementById('summary');
-        
+        const tableEl = document.getElementById('results');
+        const tbody = tableEl.querySelector('tbody');
+        const runBtn = document.getElementById('runAll');
+
         function log(msg) {
             logEl.textContent += msg + '\n';
-            logEl.scrollTop = logEl.scrollHeight;
         }
-        
-        function clearLog() {
-            logEl.textContent = '';
+
+        function computeStockWidth(svgList) {
+            let total = 0;
+            for (const svg of svgList) {
+                let minX = Infinity, maxX = -Infinity;
+                for (const g of svg.querySelectorAll('g')) {
+                    const m = (g.getAttribute('transform') || '').match(/translate\(\s*([-\d.eE]+)\s+([-\d.eE]+)\s*\)\s*rotate\(\s*([-\d.eE]+)\s*\)/);
+                    if (!m) continue;
+                    const tx = parseFloat(m[1]), ty = parseFloat(m[2]), rad = parseFloat(m[3]) * Math.PI / 180;
+                    const cos = Math.cos(rad), sin = Math.sin(rad);
+                    const poly = g.querySelector('polygon');
+                    if (!poly) continue;
+                    const nums = (poly.getAttribute('points') || '').trim().split(/[\s,]+/).map(Number);
+                    for (let i = 0; i + 1 < nums.length; i += 2) {
+                        const wx = nums[i] * cos - nums[i + 1] * sin + tx;
+                        if (wx < minX) minX = wx;
+                        if (wx > maxX) maxX = wx;
+                    }
+                }
+                if (isFinite(minX) && isFinite(maxX)) total += (maxX - minX);
+            }
+            return total;
         }
-        
-        function setButtons(enabled) {
-            document.getElementById('runJS').disabled = !enabled;
-            document.getElementById('runWASM').disabled = !enabled;
-            document.getElementById('runBoth').disabled = !enabled;
-        }
-        
-        // Load stress.svg
-        const stressSvgResponse = await fetch('../tests/stress.svg');
-        const stressSvg = await stressSvgResponse.text();
-        
-        log('Initializing Clipper WASM...');
-        await initClipper();
-        log('Clipper ready!');
-        log('');
-        
-        const results = {};
-        
-        async function runBenchmark(useWasm) {
-            const label = useWasm ? 'WASM Workers' : 'JS Workers';
-            setButtons(false);
-            clearLog();
-            
-            log(`=== ${label} Benchmark ===`);
-            log('(142 parts, 4 rotations)');
-            log('');
-            
+
+        async function runOne(name, svgText, targetEvals = 28) {
             const nest = new SvgNest();
-            const root = nest.parseSvg(stressSvg);
-            nest.setBin(root.querySelector('#bin'));
-            
+            const root = nest.parseSvg(svgText);
+            const bin = root.querySelector('#bin') || root.querySelector('rect');
+            nest.setBin(bin);
             nest.config({
                 spacing: 0,
                 curveTolerance: 0.3,
                 rotations: 4,
                 populationSize: 10,
                 mutationRate: 10,
-                useHoles: false,
+                useHoles: true,
                 exploreConcave: false,
-                useWasm: useWasm
+                workerUrl: new URL('../dist/worker.js', location.href).href
             });
 
-            const startTime = performance.now();
-            let firstResultTime = null;
-            let iterations = 0;
-            
-            try {
-                const result = await new Promise((resolve, reject) => {
-                    const timeout = setTimeout(() => {
-                        nest.stop();
-                        reject(new Error('Timeout after 60s'));
-                    }, 60000);
-                    
-                    nest.start(
-                        (progress) => {
-                            // Progress callback
-                        },
-                        (svgList, efficiency, placedParts, totalParts) => {
-                            iterations++;
-                            if (svgList && !firstResultTime) {
-                                firstResultTime = performance.now();
-                            }
-                            if (svgList && placedParts === totalParts) {
-                                clearTimeout(timeout);
-                                nest.stop();
-                                resolve({ svgList, placedParts, totalParts, efficiency });
-                            }
-                        }
-                    );
-                });
+            const t0 = performance.now();
+            let evals = 0;
+            let tFirst = null, tGen1 = null, tGen3 = null;
+            let best = null;
 
-                const endTime = performance.now();
-                const totalTime = endTime - startTime;
-                const timeToFirstResult = firstResultTime ? firstResultTime - startTime : null;
-                
-                log(`Placed: ${result.placedParts}/${result.totalParts}`);
-                log(`Efficiency: ${(result.efficiency * 100).toFixed(2)}%`);
-                log(`Time to first result: ${timeToFirstResult?.toFixed(0)}ms`);
-                log(`Total time: ${totalTime.toFixed(0)}ms`);
-                log(`Iterations: ${iterations}`);
-                
-                results[label] = {
-                    totalTime,
-                    timeToFirstResult,
-                    efficiency: result.efficiency,
-                    iterations
-                };
-                
-                return results[label];
+            await new Promise((resolve, reject) => {
+                const timer = setTimeout(() => {
+                    nest.stop();
+                    reject(new Error(`${name} timed out`));
+                }, 60000);
+
+                nest.start(() => {}, (svgList, efficiency, placed, total) => {
+                    evals++;
+                    const now = performance.now() - t0;
+                    if (svgList) {
+                        best = { svgList, efficiency, placed, total };
+                        if (tFirst === null) tFirst = now;
+                    }
+                    if (evals === 10 && tGen1 === null) tGen1 = now;
+                    if (evals >= targetEvals) {
+                        tGen3 = now;
+                        clearTimeout(timer);
+                        nest.stop();
+                        resolve();
+                    }
+                });
+            });
+
+            const sw = computeStockWidth(best.svgList);
+            const row = {
+                name,
+                placed: `${best.placed}/${best.total}`,
+                bins: best.svgList.length,
+                tFirst: tFirst?.toFixed(1),
+                tGen1: tGen1?.toFixed(1),
+                tGen3: tGen3?.toFixed(1),
+                sw: sw.toFixed(2),
+                eff: (best.efficiency * 100).toFixed(2)
+            };
+            log(`${name}: placed=${row.placed} bins=${row.bins} tFirst=${row.tFirst}ms tGen1=${row.tGen1}ms tGen3=${row.tGen3}ms sw=${row.sw} eff=${row.eff}%`);
+            const tr = document.createElement('tr');
+            tr.innerHTML = `<td>${row.name}</td><td>${row.placed}</td><td>${row.bins}</td><td>${row.tFirst}</td><td>${row.tGen1}</td><td>${row.tGen3}</td><td>${row.sw}</td><td>${row.eff}</td>`;
+            tbody.appendChild(tr);
+            tableEl.style.display = 'table';
+            return row;
+        }
+
+        async function runAll() {
+            runBtn.disabled = true;
+            tbody.innerHTML = '';
+            logEl.textContent = '';
+            try {
+                log(`navigator.hardwareConcurrency = ${navigator.hardwareConcurrency}`);
+                await initClipper();
+                const [lettersSvg, stressSvg] = await Promise.all([
+                    fetch('../tests/letters.svg').then(r => r.text()),
+                    fetch('../tests/stress.svg').then(r => r.text())
+                ]);
+                const summary = {};
+                summary.letters_h0 = await runOne('letters_h0', lettersSvg, 28);
+                summary.stress_h0 = await runOne('stress_h0', stressSvg, 28);
+                window.__BENCH_RESULT__ = summary;
+                log('DONE ' + JSON.stringify(summary));
             } catch (err) {
-                log(`Error: ${err.message}`);
-                return null;
+                log('ERROR: ' + (err?.stack || err?.message || String(err)));
+                window.__BENCH_ERROR__ = String(err);
             } finally {
-                setButtons(true);
+                runBtn.disabled = false;
             }
         }
-        
-        async function runBothBenchmarks() {
-            setButtons(false);
-            summaryEl.style.display = 'none';
-            
-            // Run JS first
-            const jsResult = await runBenchmark(false);
-            
-            // Wait a bit
-            await new Promise(r => setTimeout(r, 500));
-            
-            // Run WASM
-            log('');
-            const wasmResult = await runBenchmark(true);
-            
-            // Show summary
-            if (jsResult && wasmResult) {
-                const speedup = jsResult.totalTime / wasmResult.totalTime;
-                summaryEl.innerHTML = `
-                    <h3>Summary</h3>
-                    <p>JS Workers: ${jsResult.totalTime.toFixed(0)}ms</p>
-                    <p>WASM Workers: ${wasmResult.totalTime.toFixed(0)}ms</p>
-                    <p><strong>Speedup: ${speedup.toFixed(2)}x</strong></p>
-                `;
-                summaryEl.style.display = 'block';
-            }
-            
-            setButtons(true);
-        }
-        
-        // Export to window for button onclick handlers
-        window.runBenchmark = runBenchmark;
-        window.runBothBenchmarks = runBothBenchmarks;
+
+        runBtn.addEventListener('click', runAll);
+        await runAll();
     </script>
 </body>
 </html>

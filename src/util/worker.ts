@@ -1,81 +1,63 @@
-import { placePaths } from '../placement-logic.js';
-import { calculateNFP } from '../nfp-logic.js';
-import { initClipper, isClipperReady } from './clipper.js';
+import { initNestWasm } from './wasm.js';
+import type { WasmEngine } from '../../wasm-geometry/pkg/svgnest_wasm.js';
 
-let clipperInitPromise: Promise<void> | null = null;
-let workerNfpCache: Record<string, any> = {};
-let workerScaledCache = new Map<string, any>();
-let workerBinScaledCache = new Map<string, any>();
+let engine: WasmEngine | null = null;
+let initPromise: Promise<WasmEngine> | null = null;
 
-async function ensureClipperReady(): Promise<void> {
-  if (isClipperReady()) return;
-  if (!clipperInitPromise) {
-    clipperInitPromise = initClipper().then(() => {});
+function ensureEngine(): Promise<WasmEngine> {
+  if (engine) return Promise.resolve(engine);
+  if (!initPromise) {
+    initPromise = initNestWasm().then(w => {
+      engine = new w.WasmEngine();
+      return engine;
+    });
   }
-  return clipperInitPromise;
+  return initPromise;
 }
 
 if (typeof self !== 'undefined') {
-  // Initialize clipper immediately when worker starts
-  ensureClipperReady().catch(err => {
-    console.error('Failed to initialize clipper:', err);
+  ensureEngine().catch(err => {
+    console.error('Failed to initialize WASM nesting engine:', err);
   });
 
   self.onmessage = async function (e: MessageEvent) {
     const { type, data, id } = e.data;
-
     try {
-      // Ensure clipper is ready before processing
-      await ensureClipperReady();
-
-      let result;
-      if (type === 'resetCache') {
-        workerNfpCache = {};
-        workerScaledCache = new Map();
-        workerBinScaledCache = new Map();
+      const eng = await ensureEngine();
+      let result: any;
+      if (type === 'initProblem') {
+        eng.init_problem(
+          data.binCoords,
+          data.canonMeta,
+          data.canonCoords,
+          data.partShapeIds,
+          data.originsFlat,
+          data.numRot,
+          data.useHoles,
+          data.exploreConcave
+        );
+        result = true;
+      } else if (type === 'resetCache') {
+        eng.clear_nfp_cache();
         result = true;
       } else if (type === 'syncNfp') {
-        const { keys, polyCounts, vertCounts, coords } = data as {
-          keys: string[];
-          polyCounts: Int32Array;
-          vertCounts: Int32Array;
-          coords: Float64Array;
-        };
-        let vOff = 0;
-        let cOff = 0;
-        for (let i = 0; i < keys.length; i++) {
-          const pCount = polyCounts[i];
-          const polys = new Array(pCount);
-          for (let p = 0; p < pCount; p++) {
-            const vLen = vertCounts[vOff++];
-            const pts = new Array(vLen);
-            for (let v = 0; v < vLen; v++) {
-              pts[v] = { X: coords[cOff++], Y: coords[cOff++] };
-            }
-            polys[p] = pts;
-          }
-          workerNfpCache[keys[i]] = polys;
-        }
+        eng.import_nfps(data.packed);
         result = true;
-      } else if (type === 'nfp') {
-        result = calculateNFP(data);
       } else if (type === 'nfpBatch') {
-        const { pairs, searchEdges, useHoles } = data;
-        result = new Array(pairs.length);
-        for (let i = 0; i < pairs.length; i++) {
-          result[i] = calculateNFP({ pair: pairs[i], searchEdges, useHoles });
-        }
+        result = eng.compute_nfp_batch(data.tasks);
       } else if (type === 'place') {
-        result = placePaths(data.useWorkerCache
-          ? { ...data, nfpCache: workerNfpCache, scaledCache: workerScaledCache, binScaledCache: workerBinScaledCache }
-          : data);
+        result = eng.place_individual(data.order, data.rotIndices);
       } else {
         throw new Error('Unknown message type: ' + type);
       }
-      self.postMessage({ id, result });
+      if (ArrayBuffer.isView(result)) {
+        (self as any).postMessage({ id, result }, [result.buffer]);
+      } else {
+        self.postMessage({ id, result });
+      }
     } catch (err: any) {
       console.error(err);
-      self.postMessage({ id, error: err.message });
+      self.postMessage({ id, error: err.message || String(err) });
     }
   };
 }
