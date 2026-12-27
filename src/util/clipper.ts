@@ -25,7 +25,7 @@ interface ClipperInstance {
 }
 
 // Type for lowercase point coordinates (clipper internal format)
-type LowerPoint = { x: number; y: number };
+export type LowerPoint = { x: number; y: number };
 
 // Type for uppercase point coordinates (our format)
 type UpperPoint = { X: number; Y: number };
@@ -127,6 +127,40 @@ export function scaleUpPaths(paths: UpperPoint[][], scale: number): void {
   }
 }
 
+export function scaleToLower(
+  points: UpperPoint[],
+  scale: number,
+  negate: boolean = false,
+  ox: number = 0,
+  oy: number = 0
+): LowerPoint[] {
+  const len = points.length;
+  const result = new Array(len);
+  for (let i = 0; i < len; i++) {
+    const p = points[i];
+    if (negate) {
+      result[i] = { x: Math.round((ox - p.X) * scale), y: Math.round((oy - p.Y) * scale) };
+    } else {
+      result[i] = { x: Math.round((p.X + ox) * scale), y: Math.round((p.Y + oy) * scale) };
+    }
+  }
+  return result;
+}
+
+export function scaleToUpper(
+  points: LowerPoint[],
+  invScale: number,
+  ox: number = 0,
+  oy: number = 0
+): UpperPoint[] {
+  const len = points.length;
+  const result = new Array(len);
+  for (let i = 0; i < len; i++) {
+    result[i] = { X: points[i].x * invScale + ox, Y: points[i].y * invScale + oy };
+  }
+  return result;
+}
+
 /**
  * Clean a polygon by removing redundant points
  */
@@ -137,14 +171,46 @@ export function cleanPolygon(path: UpperPoint[], distance?: number): UpperPoint[
   return toUpper(result);
 }
 
-/**
- * Clean multiple polygons
- */
-export function cleanPolygons(paths: UpperPoint[][], distance?: number): UpperPoint[][] {
-  const clipper = getClipper();
-  const lower = paths.map(p => toLower(p));
-  const result = clipper.cleanPolygons(lower, distance);
-  return result.map(p => toUpper(p));
+export function jsAreaLower(path: LowerPoint[]): number {
+  let area = 0;
+  for (let i = 0, j = path.length - 1; i < path.length; j = i++) {
+    area += (path[j].x + path[i].x) * (path[j].y - path[i].y);
+  }
+  return 0.5 * area;
+}
+
+export function cleanPolygonRaw(path: LowerPoint[], distance?: number): LowerPoint[] {
+  return getClipper().cleanPolygon(path, distance);
+}
+
+export function cleanPolygonsRaw(paths: LowerPoint[][], distance?: number): LowerPoint[][] {
+  return getClipper().cleanPolygons(paths, distance);
+}
+
+export function clipToPathsRaw(
+  clipType: clipperWasm.ClipType,
+  subjectPaths: LowerPoint[][],
+  clipPaths: LowerPoint[][],
+  subjectFillType: clipperWasm.PolyFillType = PolyFillType.NonZero,
+  clipFillType?: clipperWasm.PolyFillType
+): LowerPoint[][] {
+  if (subjectPaths.length === 0) {
+    return [];
+  }
+  const params: any = {
+    clipType,
+    subjectInputs: subjectPaths.map(data => ({ data, closed: true })),
+    clipInputs: clipPaths.map(data => ({ data })),
+    subjectFillType
+  };
+  if (clipFillType !== undefined) {
+    params.clipFillType = clipFillType;
+  }
+  try {
+    return getClipper().clipToPaths(params);
+  } catch {
+    return [];
+  }
 }
 
 /**
@@ -166,15 +232,8 @@ export function simplifyPolygon(path: UpperPoint[], fillType?: clipperWasm.PolyF
   return result.map(p => toUpper(p));
 }
 
-/**
- * Perform Minkowski sum (for NFP calculation)
- */
-export function minkowskiSum(pattern: UpperPoint[], path: UpperPoint[], pathIsClosed: boolean): UpperPoint[][] {
-  const clipper = getClipper();
-  const patternLower = toLower(pattern);
-  const pathLower = toLower(path);
-  const result = clipper.minkowskiSumPath(patternLower, pathLower, pathIsClosed);
-  return result.map(p => toUpper(p));
+export function minkowskiSumRaw(pattern: LowerPoint[], path: LowerPoint[], pathIsClosed: boolean): LowerPoint[][] {
+  return getClipper().minkowskiSumPath(pattern, path, pathIsClosed);
 }
 
 /**
@@ -223,79 +282,25 @@ export class Clipper {
   
   execute(
     clipType: clipperWasm.ClipType,
-    fillType: clipperWasm.PolyFillType = PolyFillType.NonZero
+    fillType: clipperWasm.PolyFillType = PolyFillType.NonZero,
+    clipFillType?: clipperWasm.PolyFillType
   ): UpperPoint[][] | null {
     if (this.subjectPaths.length === 0) {
       return null;
     }
     
-    const clipper = getClipper();
-    
-    try {
-      const result = clipper.clipToPaths({
-        clipType,
-        subjectInputs: this.subjectPaths.map(p => ({ data: toLower(p), closed: true })),
-        clipInputs: this.clipPaths.map(p => ({ data: toLower(p) })),
-        subjectFillType: fillType
-      });
-      
-      return result.map(p => toUpper(p));
-    } catch (e) {
-      return null;
-    }
+    const result = clipToPathsRaw(
+      clipType,
+      this.subjectPaths.map(p => toLower(p)),
+      this.clipPaths.map(p => toLower(p)),
+      fillType,
+      clipFillType
+    );
+    return result.map(p => toUpper(p));
   }
   
   clear(): void {
     this.subjectPaths = [];
     this.clipPaths = [];
-  }
-}
-
-/**
- * ClipperOffset helper class for polygon offsetting
- */
-export class ClipperOffset {
-  private paths: { data: UpperPoint[]; joinType: clipperWasm.JoinType; endType: clipperWasm.EndType }[] = [];
-  private miterLimit: number;
-  private arcTolerance: number;
-  
-  constructor(miterLimit: number = 2, arcTolerance: number = 0.25) {
-    this.miterLimit = miterLimit;
-    this.arcTolerance = arcTolerance;
-  }
-  
-  addPath(
-    path: UpperPoint[], 
-    joinType: clipperWasm.JoinType = JoinType.Round, 
-    endType: clipperWasm.EndType = EndType.ClosedPolygon
-  ): void {
-    this.paths.push({ data: path, joinType, endType });
-  }
-  
-  execute(solution: UpperPoint[][], delta: number): void {
-    const clipper = getClipper();
-    
-    const result = clipper.offsetToPaths({
-      delta,
-      offsetInputs: this.paths.map(p => ({
-        data: toLower(p.data),
-        joinType: p.joinType,
-        endType: p.endType
-      })),
-      miterLimit: this.miterLimit,
-      arcTolerance: this.arcTolerance
-    });
-    
-    if (result) {
-      // Clear and populate the solution array
-      solution.length = 0;
-      for (const path of result) {
-        solution.push(toUpper(path));
-      }
-    }
-  }
-  
-  clear(): void {
-    this.paths = [];
   }
 }
