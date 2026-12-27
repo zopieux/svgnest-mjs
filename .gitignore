@@ -1,6 +1,6 @@
 /.orig/
 node_modules/
-dist/
+demo/dist/
 .direnv/
 *.log
 result
