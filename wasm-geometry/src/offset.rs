@@ -32,7 +32,7 @@ fn int_ring_to_f64(ring: &[IntPoint], inv_scale: f64, out: &mut Vec<f64>) {
     }
 }
 
-pub fn clean_polygon_f64(coords: &[f64], tolerance: f64) -> Vec<f64> {
+pub fn clean_polygon_f64(coords: &[f64], tolerance: f64, outward: bool) -> Vec<f64> {
     if coords.len() < 6 {
         return vec![];
     }
@@ -65,7 +65,18 @@ pub fn clean_polygon_f64(coords: &[f64], tolerance: f64) -> Vec<f64> {
     if let Some(pos) = ring.iter().position(|&p| p == first_pt) {
         ring.rotate_left(pos);
     }
-    let cleaned = clean_ring_tolerance(&ring, tolerance * scale);
+    let cleaned = if tolerance <= 0.0 {
+        clean_int_ring(&ring)
+    } else {
+        let clean_tol = match bounds_int(&ring) {
+            Some((xmin, xmax, ymin, ymax)) => {
+                let min_dim = ((xmax - xmin).min(ymax - ymin)) as f64;
+                (tolerance * scale).min(0.05 * min_dim)
+            }
+            None => return vec![],
+        };
+        simplify_conservative(&ring, clean_tol, outward)
+    };
     if cleaned.len() < 3 {
         return vec![];
     }
@@ -142,14 +153,14 @@ pub fn offset_polygon_f64(coords: &[f64], delta: f64, curve_tolerance: f64) -> V
     };
     let shapes = overlay.overlay_with_min_area_and_solver(rule, FillRule::NonZero, 0, overlay_solver());
 
-    let clean_tol = 0.5 * curve_tolerance * scale;
+    let clean_tol = (0.15 * r).min(0.5 * curve_tolerance) * scale;
     let mut out_rings = Vec::new();
     for shape in shapes {
         if let Some(outer) = shape.first() {
             if outer.len() < 3 || signed_area_2x(outer) == 0 {
                 continue;
             }
-            let cleaned = clean_ring_tolerance(outer, clean_tol);
+            let cleaned = simplify_conservative(outer, clean_tol, is_inflate);
             out_rings.push(if cleaned.len() >= 3 { cleaned } else { outer.clone() });
         }
     }
@@ -182,7 +193,7 @@ mod tests {
     #[test]
     fn clean_removes_collinear_points() {
         let sq = [0.0, 0.0, 5.0, 0.0, 10.0, 0.0, 10.0, 10.0, 0.0, 10.0];
-        let cleaned = clean_polygon_f64(&sq, 0.3);
+        let cleaned = clean_polygon_f64(&sq, 0.3, true);
         assert_eq!(cleaned.len(), 8);
         assert!((area_f64(&cleaned) - 100.0).abs() < 1e-3);
     }
@@ -209,5 +220,92 @@ mod tests {
         assert_eq!(def[0] as usize, 1);
         let a = area_f64(&def[2..]);
         assert!(a > 800.0 && a < 1100.0, "concave deflate area={}", a);
+    }
+
+    fn bounds_f64_flat(flat: &[f64]) -> (f64, f64) {
+        let mut xmin = f64::INFINITY;
+        let mut xmax = f64::NEG_INFINITY;
+        let mut ymin = f64::INFINITY;
+        let mut ymax = f64::NEG_INFINITY;
+        for c in flat.chunks_exact(2) {
+            xmin = xmin.min(c[0]);
+            xmax = xmax.max(c[0]);
+            ymin = ymin.min(c[1]);
+            ymax = ymax.max(c[1]);
+        }
+        (xmax - xmin, ymax - ymin)
+    }
+
+    #[test]
+    fn small_circle_does_not_vanish_under_large_tolerance() {
+        let n = 32;
+        let mut circle = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let a = (i as f64) * (2.0 * PI / n as f64);
+            circle.push(1.35 * a.cos());
+            circle.push(1.35 * a.sin());
+        }
+        let cleaned = clean_polygon_f64(&circle, 0.3, true);
+        assert!(cleaned.len() >= 16, "expected >= 8 verts, got {}", cleaned.len() / 2);
+        let (w, h) = bounds_f64_flat(&cleaned);
+        assert!(w >= 2.5 && h >= 2.5, "collapsed bbox: {}x{}", w, h);
+    }
+
+    #[test]
+    fn small_spacing_offset_is_not_eroded_by_curve_tolerance() {
+        let n = 32;
+        let mut oval = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let a = (i as f64) * (2.0 * PI / n as f64);
+            oval.push(2.0 * a.cos());
+            oval.push(1.8 * a.sin());
+        }
+        let off = offset_polygon_f64(&oval, 0.1, 0.3);
+        assert_eq!(off[0] as usize, 1);
+        let (w, h) = bounds_f64_flat(&off[2..]);
+        assert!(w >= 4.15 && h >= 3.75, "eroded offset bbox: {}x{}", w, h);
+    }
+
+    fn diff_area_f64(subj: &[f64], clip: &[f64]) -> f64 {
+        let scale = 10_000.0;
+        let s = ensure_cw(clean_int_ring(&f64_to_int_ring(subj, scale)));
+        let c = ensure_cw(clean_int_ring(&f64_to_int_ring(clip, scale)));
+        let mut ov = Overlay::new(s.len() + c.len());
+        ov.add_contour(&s, ShapeType::Subject);
+        ov.add_contour(&c, ShapeType::Clip);
+        let res = ov.overlay_with_min_area_and_solver(OverlayRule::Difference, FillRule::NonZero, 0, overlay_solver());
+        let mut area_2x: i128 = 0;
+        for shape in res {
+            for (k, ring) in shape.iter().enumerate() {
+                let a = signed_area_2x(ring).abs();
+                area_2x += if k == 0 { a } else { -a };
+            }
+        }
+        (area_2x as f64) / (2.0 * scale * scale)
+    }
+
+    #[test]
+    fn outward_and_inward_clean_preserve_strict_containment() {
+        let n = 32;
+        let mut circle = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let a = (i as f64) * (2.0 * PI / n as f64);
+            circle.push(1.35 * a.cos());
+            circle.push(1.35 * a.sin());
+        }
+        let concave = [0.0, 0.0, 20.0, 0.0, 20.0, 10.0, 10.0, 10.0, 10.0, 20.0, 0.0, 20.0];
+        let mut rounded_l = Vec::new();
+        for i in 0..=8 {
+            let a = (i as f64) * (PI / 16.0);
+            rounded_l.push(20.0 + 3.0 * a.cos());
+            rounded_l.push(3.0 * a.sin());
+        }
+        rounded_l.extend_from_slice(&[20.0, 10.0, 10.0, 10.0, 10.0, 20.0, 0.0, 20.0, 0.0, 0.0]);
+        for (name, poly) in [("circle", circle.as_slice()), ("concave", concave.as_slice()), ("rounded_l", rounded_l.as_slice())] {
+            let outer = clean_polygon_f64(poly, 0.3, true);
+            let inner = clean_polygon_f64(poly, 0.3, false);
+            assert!(diff_area_f64(poly, &outer) < 1e-4, "{}: raw leaked outside outward-clean", name);
+            assert!(diff_area_f64(&inner, poly) < 1e-4, "{}: inward-clean leaked outside raw", name);
+        }
     }
 }

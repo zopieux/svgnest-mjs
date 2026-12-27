@@ -1,6 +1,6 @@
 {
   "name": "svgnest-mjs",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "SVG nesting tool",
   "main": "dist/svgnest.mjs",
   "module": "dist/svgnest.mjs",

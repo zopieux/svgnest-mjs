@@ -446,7 +446,8 @@ class SvgParser {
         const cx = parseFloat(element.getAttribute('cx') || '0');
         const cy = parseFloat(element.getAttribute('cy') || '0');
 
-        let num = Math.ceil((2 * Math.PI) / Math.acos(1 - (this.conf.tolerance / radius)));
+        const circleTol = Math.min(this.conf.tolerance, 0.05 * radius);
+        let num = Math.ceil((2 * Math.PI) / Math.acos(1 - (circleTol / radius)));
 
         if (num < 3 || isNaN(num)) {
           num = 3;
@@ -470,7 +471,8 @@ class SvgParser {
         const cxEllipse = parseFloat(element.getAttribute('cx') || '0');
         const cyEllipse = parseFloat(element.getAttribute('cy') || '0');
 
-        let numEllipse = Math.ceil((2 * Math.PI) / Math.acos(1 - (this.conf.tolerance / maxradius)));
+        const ellipseTol = Math.min(this.conf.tolerance, 0.05 * maxradius);
+        let numEllipse = Math.ceil((2 * Math.PI) / Math.acos(1 - (ellipseTol / maxradius)));
 
         if (numEllipse < 3 || isNaN(numEllipse)) {
           numEllipse = 3;

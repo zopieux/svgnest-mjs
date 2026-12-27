@@ -14,8 +14,8 @@ use nfp::*;
 use placement::*;
 
 #[wasm_bindgen]
-pub fn clean_polygon_wasm(coords: &[f64], tolerance: f64) -> Vec<f64> {
-    offset::clean_polygon_f64(coords, tolerance)
+pub fn clean_polygon_wasm(coords: &[f64], tolerance: f64, outward: bool) -> Vec<f64> {
+    offset::clean_polygon_f64(coords, tolerance, outward)
 }
 
 #[wasm_bindgen]

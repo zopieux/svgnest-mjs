@@ -262,6 +262,152 @@ describe('Core Algorithm', () => {
     expect(withoutHoles.placedParts).toBe(2);
     expect(withoutHoles.svgList.length).toBe(2);
   });
+
+  it('should nest small curved parts with zero or small spacing without raw overlap (degenerate.svg)', async () => {
+    const rawSvg = fs.readFileSync(path.resolve(__dirname, 'degenerate.svg'), 'utf8');
+    const svgWithBin = rawSvg.replace('</svg>', '<rect id="bin" x="0" y="0" width="200" height="300"/></svg>');
+    const workerUrl = path.resolve(__dirname, '../dist/worker.js');
+
+    const parsePathRing = (d) => {
+      const nums = d.replace(/[MLZz]/g, ' ').trim().split(/[\s,]+/).filter(Boolean).map(Number);
+      const pts = [];
+      for (let i = 0; i < nums.length; i += 2) pts.push({ X: nums[i], Y: nums[i + 1] });
+      return pts;
+    };
+    const pointInPoly = (pt, poly) => {
+      let inside = false;
+      for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+        const xi = poly[i].X, yi = poly[i].Y, xj = poly[j].X, yj = poly[j].Y;
+        if (((yi > pt.Y) !== (yj > pt.Y)) && (pt.X < (xj - xi) * (pt.Y - yi) / (yj - yi) + xi)) {
+          inside = !inside;
+        }
+      }
+      return inside;
+    };
+    const inSolid = (pt, shape) => pointInPoly(pt, shape.outer) && !shape.holes.some(h => pointInPoly(pt, h));
+    const segInter = (a, b, c, d) => {
+      const ccw = (p, q, r) => (r.Y - p.Y) * (q.X - p.X) > (q.Y - p.Y) * (r.X - p.X);
+      return ccw(a, c, d) !== ccw(b, c, d) && ccw(a, b, c) !== ccw(a, b, d);
+    };
+    const ringBounds = (pts) => {
+      let xmin = Infinity, xmax = -Infinity, ymin = Infinity, ymax = -Infinity;
+      for (const p of pts) {
+        if (p.X < xmin) xmin = p.X;
+        if (p.X > xmax) xmax = p.X;
+        if (p.Y < ymin) ymin = p.Y;
+        if (p.Y > ymax) ymax = p.Y;
+      }
+      return { xmin, xmax, ymin, ymax };
+    };
+    const ringsCross = (a, b) => {
+      for (let i = 0; i < a.length; i++) {
+        const a1 = a[i], a2 = a[(i + 1) % a.length];
+        for (let j = 0; j < b.length; j++) {
+          if (segInter(a1, a2, b[j], b[(j + 1) % b.length])) return true;
+        }
+      }
+      return false;
+    };
+    const distToSeg = (p, a, b) => {
+      const dx = b.X - a.X, dy = b.Y - a.Y, l2 = dx * dx + dy * dy;
+      const t = l2 === 0 ? 0 : Math.max(0, Math.min(1, ((p.X - a.X) * dx + (p.Y - a.Y) * dy) / l2));
+      return Math.hypot(p.X - (a.X + t * dx), p.Y - (a.Y + t * dy));
+    };
+    const maxPen = (a, b) => {
+      let mx = 0;
+      const bRings = [b.outer, ...b.holes];
+      for (const p of a.outer) {
+        if (!inSolid(p, b)) continue;
+        let md = Infinity;
+        for (const r of bRings) {
+          for (let i = 0; i < r.length; i++) {
+            md = Math.min(md, distToSeg(p, r[i], r[(i + 1) % r.length]));
+          }
+        }
+        mx = Math.max(mx, md);
+      }
+      return mx;
+    };
+
+    for (const spacing of [0.2, 0]) {
+      const nest = new SvgNest();
+      const root = nest.parseSvg(svgWithBin);
+      nest.setBin(root.querySelector('#bin'));
+      nest.config({
+        spacing,
+        curveTolerance: 0.3,
+        rotations: 4,
+        populationSize: 6,
+        useHoles: true,
+        workerUrl
+      });
+
+      const result = await new Promise((resolve, reject) => {
+        const timeout = setTimeout(() => {
+          nest.stop();
+          reject(new Error('Test timed out'));
+        }, 15000);
+        let evals = 0;
+        let latest = null;
+        nest.start(() => {}, (svgList, efficiency, placedParts, totalParts) => {
+          evals++;
+          if (svgList) {
+            latest = { svgList, efficiency, placedParts, totalParts };
+          }
+          if (evals >= 3 && latest) {
+            clearTimeout(timeout);
+            nest.stop();
+            resolve(latest);
+          }
+        });
+      });
+
+      expect(result.placedParts).toBe(26);
+      expect(result.totalParts).toBe(26);
+      expect(result.svgList.length).toBeGreaterThanOrEqual(1);
+
+      let rawOverlaps = 0;
+      let maxPenetration = 0;
+      for (const binSvg of result.svgList) {
+        const groups = Array.from(binSvg.querySelectorAll('g'));
+        const shapes = groups.map((g) => {
+          const m = /translate\(([-\d.e+]+)\s+([-\d.e+]+)\)\s*rotate\(([-\d.e+]+)\)/.exec(g.getAttribute('transform'));
+          const tx = +m[1], ty = +m[2], rad = (+m[3]) * Math.PI / 180;
+          const c = Math.cos(rad), s = Math.sin(rad);
+          const transform = (pts) => pts.map(p => ({ X: p.X * c - p.Y * s + tx, Y: p.X * s + p.Y * c + ty }));
+          const outer = transform(parsePathRing(g.children[0].getAttribute('d')));
+          const holes = Array.from(g.children).slice(1).map(h => transform(parsePathRing(h.getAttribute('d'))));
+          return { outer, holes, bounds: ringBounds(outer) };
+        });
+
+        for (let i = 0; i < shapes.length; i++) {
+          for (let j = i + 1; j < shapes.length; j++) {
+            const a = shapes[i], b = shapes[j];
+            if (a.bounds.xmax <= b.bounds.xmin || b.bounds.xmax <= a.bounds.xmin ||
+                a.bounds.ymax <= b.bounds.ymin || b.bounds.ymax <= a.bounds.ymin) {
+              continue;
+            }
+            if (spacing > 0) {
+              const aRings = [a.outer, ...a.holes];
+              const bRings = [b.outer, ...b.holes];
+              const boundaryCross = aRings.some(ar => bRings.some(br => ringsCross(ar, br)));
+              const solidInside = a.outer.some(p => inSolid(p, b)) || b.outer.some(p => inSolid(p, a));
+              if (boundaryCross || solidInside) {
+                rawOverlaps++;
+              }
+            } else {
+              maxPenetration = Math.max(maxPenetration, maxPen(a, b), maxPen(b, a));
+            }
+          }
+        }
+      }
+      if (spacing > 0) {
+        expect(rawOverlaps).toBe(0);
+      } else {
+        expect(maxPenetration).toBeLessThan(1e-4);
+      }
+    }
+  }, 15000);
 });
 
 describe('SvgNest API Edge Cases', () => {

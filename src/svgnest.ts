@@ -141,7 +141,7 @@ export class SvgNest {
       }
     }
 
-    SvgParser.config({ tolerance: this.configData.curveTolerance });
+    SvgParser.config({ tolerance: this.effectiveCurveTolerance() });
 
     this.best = null;
     this.binPolygon = null;
@@ -170,7 +170,7 @@ export class SvgNest {
     this.offsetTree(this.tree, 0.5 * this.configData.spacing, this.polygonOffset.bind(this));
 
     const binPoly = SvgParser.polygonify(this.bin);
-    const cleanedBin = this.cleanPolygon(binPoly as Polygon);
+    const cleanedBin = this.cleanPolygon(binPoly as Polygon, false);
     if (!cleanedBin || cleanedBin.length < 3) {
       return false;
     }
@@ -719,17 +719,20 @@ export class SvgNest {
   getParts(nodes: Element[]): Polygon[] {
     const polygons: Polygon[] = [];
 
+    const minArea = this.effectiveCurveTolerance() * this.effectiveCurveTolerance();
     for (let i = 0; i < nodes.length; i++) {
       let poly = SvgParser.polygonify(nodes[i]) as Polygon;
-      poly = this.cleanPolygon(poly) as Polygon;
+      // Clean self-intersections with zero simplification before building the hole tree so holes cannot escape parents.
+      poly = this.cleanPolygon(poly, true, 0) as Polygon;
 
-      if (poly && poly.length > 2 && Math.abs(GeometryUtil.polygonArea(poly)) > this.configData.curveTolerance * this.configData.curveTolerance) {
+      if (poly && poly.length > 2 && Math.abs(GeometryUtil.polygonArea(poly)) > minArea) {
         poly.source = i;
         polygons.push(poly);
       }
     }
 
     toTree(polygons);
+    this.simplifyTree(polygons, true);
 
     function toTree(list: Polygon[], idstart?: number) {
       const parents: Polygon[] = [];
@@ -821,10 +824,31 @@ export class SvgNest {
     return result;
   }
 
-  cleanPolygon(polygon: Polygon): Polygon | null {
+  private effectiveCurveTolerance(): number {
+    return this.configData.spacing > 0
+      ? Math.min(this.configData.curveTolerance, this.configData.spacing * 0.2)
+      : this.configData.curveTolerance;
+  }
+
+  private simplifyTree(list: Polygon[], outward: boolean): void {
+    const tol = this.effectiveCurveTolerance();
+    for (let i = 0; i < list.length; i++) {
+      const simplified = this.cleanPolygon(list[i], outward, tol);
+      if (simplified && simplified.length >= 3) {
+        list[i].splice(0, list[i].length, ...simplified);
+      }
+      if (list[i].children && list[i].children!.length > 0) {
+        this.simplifyTree(list[i].children!, !outward);
+      }
+    }
+  }
+
+  cleanPolygon(polygon: Polygon, outward = true, tolerance?: number): Polygon | null {
+    const tol = tolerance ?? this.effectiveCurveTolerance();
     const flat = getNestWasm().clean_polygon_wasm(
       this.flattenPolygon(polygon),
-      this.configData.curveTolerance
+      tol,
+      outward
     );
     return flat.length >= 6 ? this.unflattenPolygon(flat) : null;
   }

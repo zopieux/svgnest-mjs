@@ -13,7 +13,7 @@
 
         wasmPkg = pkgs.stdenv.mkDerivation {
           pname = "svgnest-wasm";
-          version = "2.0.0";
+          version = "2.0.1";
           src = ./wasm-geometry;
 
           cargoDeps = pkgs.rustPlatform.importCargoLock {
@@ -44,7 +44,7 @@
       {
         packages.svgnest = pkgs.mkYarnPackage {
           pname = "svgnest-mjs";
-          version = "2.0.0";
+          version = "2.0.1";
           src = ./.;
 
           buildPhase = ''

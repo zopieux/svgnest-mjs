@@ -99,84 +99,314 @@ fn dist_sq_f64(a: IntPoint, b: IntPoint) -> f64 {
 }
 
 #[inline(always)]
-fn dist_from_line_sq(pt: IntPoint, ln1: IntPoint, ln2: IntPoint) -> f64 {
-    let a = (ln1.y as f64) - (ln2.y as f64);
-    let b = (ln2.x as f64) - (ln1.x as f64);
-    let denom = a * a + b * b;
-    if denom == 0.0 {
-        return dist_sq_f64(pt, ln1);
+fn dist_to_seg_sq_f64(pt: IntPoint, a: IntPoint, b: IntPoint) -> f64 {
+    let dx = (b.x as f64) - (a.x as f64);
+    let dy = (b.y as f64) - (a.y as f64);
+    let len_sq = dx * dx + dy * dy;
+    if len_sq == 0.0 {
+        return dist_sq_f64(pt, a);
     }
-    let d = a * ((pt.x as f64) - (ln1.x as f64)) + b * ((pt.y as f64) - (ln1.y as f64));
-    (d * d) / denom
+    let t = (((pt.x as f64) - (a.x as f64)) * dx + ((pt.y as f64) - (a.y as f64)) * dy) / len_sq;
+    let t = t.clamp(0.0, 1.0);
+    let px = (a.x as f64) + t * dx;
+    let py = (a.y as f64) + t * dy;
+    let ex = (pt.x as f64) - px;
+    let ey = (pt.y as f64) - py;
+    ex * ex + ey * ey
 }
 
-#[inline(always)]
-fn slopes_near_collinear(pt1: IntPoint, pt2: IntPoint, pt3: IntPoint, dist_sq: f64) -> bool {
-    if (pt1.x as i64 - pt2.x as i64).abs() > (pt1.y as i64 - pt2.y as i64).abs() {
-        if (pt1.x > pt2.x) == (pt1.x < pt3.x) {
-            dist_from_line_sq(pt1, pt2, pt3) < dist_sq
-        } else if (pt2.x > pt1.x) == (pt2.x < pt3.x) {
-            dist_from_line_sq(pt2, pt1, pt3) < dist_sq
-        } else {
-            dist_from_line_sq(pt3, pt1, pt2) < dist_sq
+fn orient_sign(a: IntPoint, b: IntPoint, c: IntPoint) -> i8 {
+    let v = cross_pts(a, b, c);
+    if v > 0 { 1 } else if v < 0 { -1 } else { 0 }
+}
+
+fn on_segment_inclusive(a: IntPoint, b: IntPoint, p: IntPoint) -> bool {
+    p.x >= a.x.min(b.x)
+        && p.x <= a.x.max(b.x)
+        && p.y >= a.y.min(b.y)
+        && p.y <= a.y.max(b.y)
+}
+
+fn segs_intersect(p1: IntPoint, p2: IntPoint, q1: IntPoint, q2: IntPoint, allow_shared_endpoints: bool) -> bool {
+    if p1.x.max(p2.x) < q1.x.min(q2.x)
+        || q1.x.max(q2.x) < p1.x.min(p2.x)
+        || p1.y.max(p2.y) < q1.y.min(q2.y)
+        || q1.y.max(q2.y) < p1.y.min(p2.y)
+    {
+        return false;
+    }
+    let o1 = orient_sign(p1, p2, q1);
+    let o2 = orient_sign(p1, p2, q2);
+    let o3 = orient_sign(q1, q2, p1);
+    let o4 = orient_sign(q1, q2, p2);
+    if o1 != o2 && o3 != o4 && o1 != 0 && o2 != 0 && o3 != 0 && o4 != 0 {
+        return true;
+    }
+    let check_pt = |a: IntPoint, b: IntPoint, p: IntPoint, o: i8| -> bool {
+        if o != 0 || !on_segment_inclusive(a, b, p) {
+            return false;
         }
-    } else if (pt1.y > pt2.y) == (pt1.y < pt3.y) {
-        dist_from_line_sq(pt1, pt2, pt3) < dist_sq
-    } else if (pt2.y > pt1.y) == (pt2.y < pt3.y) {
-        dist_from_line_sq(pt2, pt1, pt3) < dist_sq
-    } else {
-        dist_from_line_sq(pt3, pt1, pt2) < dist_sq
-    }
-}
-
-pub fn clean_ring_tolerance(pts: &[IntPoint], tol: f64) -> Vec<IntPoint> {
-    let out = clean_int_ring(pts);
-    if out.len() <= 3 || tol <= 0.0 {
-        return out;
-    }
-    let n = out.len();
-    let dist_sq = tol * tol;
-    let mut prev: Vec<usize> = (0..n).map(|i| (i + n - 1) % n).collect();
-    let mut next: Vec<usize> = (0..n).map(|i| (i + 1) % n).collect();
-    let mut visited = vec![false; n];
-
-    let exclude = |op: usize, prev: &mut [usize], next: &mut [usize], visited: &mut [bool]| -> usize {
-        let r = prev[op];
-        let nx = next[op];
-        next[r] = nx;
-        prev[nx] = r;
-        visited[r] = false;
-        r
+        if allow_shared_endpoints && (p == a || p == b) {
+            return false;
+        }
+        true
     };
+    check_pt(p1, p2, q1, o1)
+        || check_pt(p1, p2, q2, o2)
+        || check_pt(q1, q2, p1, o3)
+        || check_pt(q1, q2, p2, o4)
+}
 
-    let mut cur = 0usize;
-    let mut size = n;
-    while !visited[cur] && next[cur] != prev[cur] {
-        let p = prev[cur];
-        let nx = next[cur];
-        if dist_sq_f64(out[cur], out[p]) <= dist_sq {
-            cur = exclude(cur, &mut prev, &mut next, &mut visited);
-            size = size.saturating_sub(1);
-        } else if dist_sq_f64(out[p], out[nx]) <= dist_sq {
-            exclude(nx, &mut prev, &mut next, &mut visited);
-            cur = exclude(cur, &mut prev, &mut next, &mut visited);
-            size = size.saturating_sub(2);
-        } else if slopes_near_collinear(out[p], out[cur], out[nx], dist_sq) {
-            cur = exclude(cur, &mut prev, &mut next, &mut visited);
-            size = size.saturating_sub(1);
-        } else {
-            visited[cur] = true;
-            cur = nx;
+fn seg_hits_ring(
+    p1: IntPoint,
+    p2: IntPoint,
+    cur: &[IntPoint],
+    skip: &[usize],
+    adj: &[usize],
+) -> bool {
+    let m = cur.len();
+    for e in 0..m {
+        if skip.contains(&e) {
+            continue;
+        }
+        let allow_shared = adj.contains(&e);
+        if segs_intersect(p1, p2, cur[e], cur[(e + 1) % m], allow_shared) {
+            return true;
+        }
+    }
+    false
+}
+
+fn tri_ccw_contains_other(a: IntPoint, b: IntPoint, c: IntPoint, cur: &[IntPoint], skip: &[usize]) -> bool {
+    for (idx, &p) in cur.iter().enumerate() {
+        if skip.contains(&idx) {
+            continue;
+        }
+        if cross_pts(a, b, p) >= 0 && cross_pts(b, c, p) >= 0 && cross_pts(c, a, p) >= 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn cyclic_verts_within(orig: &[IntPoint], start: usize, end: usize, a: IntPoint, b: IntPoint, tol_sq: f64) -> Option<f64> {
+    let n = orig.len();
+    let mut max_d = 0.0f64;
+    let mut k = start;
+    loop {
+        let d = dist_to_seg_sq_f64(orig[k], a, b);
+        if d > tol_sq {
+            return None;
+        }
+        if d > max_d {
+            max_d = d;
+        }
+        if k == end {
+            break;
+        }
+        k = (k + 1) % n;
+    }
+    Some(max_d)
+}
+
+fn nearest_cyclic_vert(orig: &[IntPoint], start: usize, end: usize, pt: IntPoint) -> usize {
+    let n = orig.len();
+    let mut best = start;
+    let mut best_d = f64::INFINITY;
+    let mut k = start;
+    loop {
+        let d = dist_sq_f64(orig[k], pt);
+        if d < best_d {
+            best_d = d;
+            best = k;
+        }
+        if k == end {
+            break;
+        }
+        k = (k + 1) % n;
+    }
+    best
+}
+
+fn min_dist_to_cyclic_edges(orig: &[IntPoint], start: usize, end: usize, pt: IntPoint) -> f64 {
+    let n = orig.len();
+    let mut min_d = f64::INFINITY;
+    let mut k = start;
+    loop {
+        let kn = (k + 1) % n;
+        let d = dist_to_seg_sq_f64(pt, orig[k], orig[kn]);
+        if d < min_d {
+            min_d = d;
+        }
+        if kn == end {
+            break;
+        }
+        k = kn;
+    }
+    min_d
+}
+
+enum SimplifyOp {
+    DropReflex { i: usize, err_sq: f64 },
+    CollapseEdge { i: usize, x: IntPoint, k_mid: usize, err_sq: f64 },
+}
+
+impl SimplifyOp {
+    fn err_sq(&self) -> f64 {
+        match *self {
+            SimplifyOp::DropReflex { err_sq, .. } | SimplifyOp::CollapseEdge { err_sq, .. } => err_sq,
+        }
+    }
+}
+
+/// Simplifies a simple ring conservatively in exact integer arithmetic:
+/// `outward = true` guarantees `raw ⊆ simplified`; `outward = false` guarantees `simplified ⊆ raw`.
+pub fn simplify_conservative(pts: &[IntPoint], tol: f64, outward: bool) -> Vec<IntPoint> {
+    let cleaned_input = clean_int_ring(pts);
+    if cleaned_input.len() <= 3 || tol <= 0.0 {
+        return ensure_ccw(cleaned_input);
+    }
+    let mut orig = ensure_ccw(cleaned_input.clone());
+    // Reversing puts the interior on the right so the same expansion moves strictly inward.
+    if !outward {
+        orig.reverse();
+    }
+    let n = orig.len();
+    let tol_sq = tol * tol;
+    let mut cur = orig.clone();
+    let mut edge_start: Vec<usize> = (0..n).collect();
+    let mut edge_end: Vec<usize> = (0..n).map(|i| (i + 1) % n).collect();
+
+    while cur.len() > 3 {
+        let m = cur.len();
+        let mut best: Option<SimplifyOp> = None;
+        let mut best_err = tol_sq;
+
+        for i in 0..m {
+            let prev = (i + m - 1) % m;
+            let prev2 = (i + m - 2) % m;
+            let next = (i + 1) % m;
+            let next2 = (i + 2) % m;
+            let a = cur[prev];
+            let b = cur[i];
+            let c = cur[next];
+            let turn = cross_pts(a, b, c);
+
+            if turn <= 0 {
+                if let Some(err_sq) = cyclic_verts_within(&orig, edge_start[prev], edge_end[i], a, c, best_err) {
+                    let tri_ok = turn == 0 || !tri_ccw_contains_other(a, c, b, &cur, &[prev, i, next]);
+                    if tri_ok && !seg_hits_ring(a, c, &cur, &[prev, i], &[prev2, next]) {
+                        best_err = err_sq;
+                        best = Some(SimplifyOp::DropReflex { i, err_sq });
+                    }
+                }
+            } else if m >= 4 {
+                let d = cur[next2];
+                if cross_pts(b, c, d) <= 0 {
+                    continue;
+                }
+                let d1x = (b.x as i128) - (a.x as i128);
+                let d1y = (b.y as i128) - (a.y as i128);
+                let d2x = (d.x as i128) - (c.x as i128);
+                let d2y = (d.y as i128) - (c.y as i128);
+                let denom = d1x * d2y - d1y * d2x;
+                if denom <= 0 {
+                    continue;
+                }
+                let cax = (c.x as i128) - (a.x as i128);
+                let cay = (c.y as i128) - (a.y as i128);
+                let t = (cax * d2y - cay * d2x) as f64 / denom as f64;
+                let u = (cax * d1y - cay * d1x) as f64 / denom as f64;
+                if !(t >= 1.0 && u <= 0.0) {
+                    continue;
+                }
+                let xf = (a.x as f64) + t * (d1x as f64);
+                let yf = (a.y as f64) + t * (d1y as f64);
+                if !xf.is_finite() || !yf.is_finite() || xf.abs() > 1.0e9 || yf.abs() > 1.0e9 {
+                    continue;
+                }
+                let x0 = xf.floor() as i32;
+                let y0 = yf.floor() as i32;
+                let mut best_cand: Option<(IntPoint, f64, usize)> = None;
+                for ox in 0..=1 {
+                    for oy in 0..=1 {
+                        let x = IntPoint::new(x0 + ox, y0 + oy);
+                        if cross_pts(a, x, b) < 0
+                            || cross_pts(x, d, c) < 0
+                            || cross_pts(a, x, d) <= 0
+                            || cross_pts(b, c, x) > 0
+                        {
+                            continue;
+                        }
+                        let d_apex = min_dist_to_cyclic_edges(&orig, edge_start[prev], edge_end[next], x);
+                        if d_apex > best_err {
+                            continue;
+                        }
+                        let k_mid = nearest_cyclic_vert(&orig, edge_start[i], edge_end[i], x);
+                        let Some(e1) = cyclic_verts_within(&orig, edge_start[prev], k_mid, a, x, best_err) else {
+                            continue;
+                        };
+                        let Some(e2) = cyclic_verts_within(&orig, k_mid, edge_end[next], x, d, best_err) else {
+                            continue;
+                        };
+                        let err_sq = d_apex.max(e1).max(e2);
+                        if best_cand.is_none_or(|(_, be, _)| err_sq < be) {
+                            best_cand = Some((x, err_sq, k_mid));
+                        }
+                    }
+                }
+                if let Some((x, err_sq, k_mid)) = best_cand {
+                    let tri_ok = cross_pts(b, x, c) <= 0 || !tri_ccw_contains_other(b, x, c, &cur, &[i, next]);
+                    if tri_ok
+                        && !seg_hits_ring(a, x, &cur, &[prev, i, next], &[prev2])
+                        && !seg_hits_ring(x, d, &cur, &[prev, i, next], &[next2])
+                    {
+                        best_err = err_sq;
+                        best = Some(SimplifyOp::CollapseEdge { i, x, k_mid, err_sq });
+                    }
+                }
+            }
+        }
+
+        let Some(op) = best else {
+            break;
+        };
+        if op.err_sq() > tol_sq {
+            break;
+        }
+        match op {
+            SimplifyOp::DropReflex { i, .. } => {
+                let prev = (i + m - 1) % m;
+                edge_end[prev] = edge_end[i];
+                cur.remove(i);
+                edge_start.remove(i);
+                edge_end.remove(i);
+            }
+            SimplifyOp::CollapseEdge { i, x, k_mid, .. } => {
+                let prev = (i + m - 1) % m;
+                let next = (i + 1) % m;
+                edge_end[prev] = k_mid;
+                edge_start[i] = k_mid;
+                edge_end[i] = edge_end[next];
+                cur[i] = x;
+                cur.remove(next);
+                edge_start.remove(next);
+                edge_end.remove(next);
+            }
         }
     }
 
-    if size < 3 {
-        return vec![];
+    let mut res = clean_int_ring(&cur);
+    let area_ok = if outward {
+        signed_area_2x(&res) < 0
+    } else {
+        signed_area_2x(&res) > 0
+    };
+    if res.len() < 3 || !area_ok {
+        return ensure_ccw(cleaned_input);
     }
-    let mut res = Vec::with_capacity(size);
-    for _ in 0..size {
-        res.push(out[cur]);
-        cur = next[cur];
+    if !outward {
+        res.reverse();
     }
     res
 }

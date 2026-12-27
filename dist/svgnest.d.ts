@@ -55,7 +55,9 @@ export declare class SvgNest {
     private flattenPolygon;
     private unflattenPolygon;
     polygonOffset(polygon: Polygon, offset: number): Polygon[];
-    cleanPolygon(polygon: Polygon): Polygon | null;
+    private effectiveCurveTolerance;
+    private simplifyTree;
+    cleanPolygon(polygon: Polygon, outward?: boolean, tolerance?: number): Polygon | null;
     applyPlacement(placement: Placement[][]): SVGSVGElement[];
     flattenTree(t: Polygon[], hole: boolean): Polygon[];
     stop(): void;
