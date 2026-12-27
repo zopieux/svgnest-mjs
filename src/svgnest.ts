@@ -375,6 +375,7 @@ export class SvgNest {
     }
 
     return {
+      wasmModule: getNestWasm().wasmModule,
       binCoords,
       canonMeta: new Int32Array(canonMetaArr),
       canonCoords: new Float64Array(canonCoordsArr),

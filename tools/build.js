@@ -112,33 +112,8 @@ async function build() {
     outfile: path.join(distDir, "worker.js"),
     platform: "browser",
     target: "es2022",
-    loader: { ".wasm": "binary" },
   });
 
-  // Create dist/package.json
-  const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf8"));
-  const distPkg = {
-    name: pkg.name,
-    version: pkg.version,
-    description: pkg.description,
-    type: "module",
-    main: "dist/svgnest.mjs",
-    module: "dist/svgnest.mjs",
-    types: "dist/index.d.ts",
-    exports: {
-      ".": {
-        "import": "./dist/svgnest.mjs",
-        "types": "./dist/index.d.ts"
-      },
-      "./worker": "./dist/worker.js"
-    },
-    dependencies: pkg.dependencies,
-    repository: pkg.repository,
-    license: pkg.license
-  };
-  
-  fs.writeFileSync(path.join(distDir, "package.json"), JSON.stringify(distPkg, null, 2));
-  
   // Generate type definitions
   try {
     console.log("Generating type definitions...");

@@ -1,13 +1,19 @@
 {
   "name": "svgnest-mjs",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "SVG nesting tool",
   "main": "dist/svgnest.mjs",
   "module": "dist/svgnest.mjs",
   "type": "module",
   "types": "dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
   "exports": {
-    ".": "./dist/svgnest.mjs",
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/svgnest.mjs"
+    },
     "./worker": "./dist/worker.js"
   },
   "repository": {

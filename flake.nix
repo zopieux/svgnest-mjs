@@ -10,21 +10,52 @@
     utils.lib.eachDefaultSystem (system:
       let
         pkgs = import nixpkgs { inherit system; };
+
+        wasmPkg = pkgs.stdenv.mkDerivation {
+          pname = "svgnest-wasm";
+          version = "2.0.0";
+          src = ./wasm-geometry;
+
+          cargoDeps = pkgs.rustPlatform.importCargoLock {
+            lockFile = ./wasm-geometry/Cargo.lock;
+          };
+
+          nativeBuildInputs = with pkgs; [
+            rustPlatform.cargoSetupHook
+            rustc
+            cargo
+            lld
+            wasm-bindgen-cli
+            binaryen
+          ];
+
+          buildPhase = ''
+            cargo build --target wasm32-unknown-unknown --release --offline
+            wasm-bindgen --target web --out-dir pkg --out-name svgnest_wasm target/wasm32-unknown-unknown/release/svgnest_wasm.wasm
+            wasm-opt -O3 --strip-debug pkg/svgnest_wasm_bg.wasm -o pkg/svgnest_wasm_bg.wasm
+          '';
+
+          installPhase = ''
+            mkdir -p $out
+            cp -r pkg/. $out/
+          '';
+        };
       in
       {
         packages.svgnest = pkgs.mkYarnPackage {
           pname = "svgnest-mjs";
-          version = "1.0.0";
+          version = "2.0.0";
           src = ./.;
-
-          # yarnLock = ./yarn.lock;
-          # packageJSON = ./package.json;
 
           buildPhase = ''
             export HOME=$TMPDIR
             cd deps/svgnest-mjs
 
-            # Run build
+            mkdir -p wasm-geometry/pkg
+            cp -r ${wasmPkg}/. wasm-geometry/pkg/
+            chmod -R u+w wasm-geometry/pkg
+            touch wasm-geometry/pkg/svgnest_wasm_bg.wasm
+
             node tools/build.js
           '';
 
@@ -37,11 +68,7 @@
           installPhase = ''
             mkdir -p $out
             cp -r dist $out/
-            
-            # Move package.json from dist to root
-            mv $out/dist/package.json $out/package.json
-            
-            # Copy root files if relevant, though dist/ is the artifact.
+            cp package.json $out/package.json
             [ -f README.md ] && cp README.md $out/
             [ -f LICENSE.txt ] && cp LICENSE.txt $out/
           '';

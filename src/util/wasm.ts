@@ -10,6 +10,7 @@ import initWasm, {
 import wasmBytes from '../../wasm-geometry/pkg/svgnest_wasm_bg.wasm';
 
 export interface NestWasm {
+  wasmModule: WebAssembly.Module;
   WasmEngine: typeof WasmEngine;
   WasmGa: typeof WasmGa;
   clean_polygon_wasm: typeof clean_polygon_wasm;
@@ -22,9 +23,10 @@ let initPromise: Promise<NestWasm> | null = null;
 export async function initNestWasm(): Promise<NestWasm> {
   if (wasmReady) return wasmReady;
   if (!initPromise) {
-    initPromise = initWasm({ module_or_path: wasmBytes as BufferSource }).then(() => {
+    initPromise = WebAssembly.compile(wasmBytes as BufferSource).then(async (wasmModule) => {
+      await initWasm({ module_or_path: wasmModule });
       init_panic_hook();
-      wasmReady = { WasmEngine, WasmGa, clean_polygon_wasm, offset_polygon_wasm };
+      wasmReady = { wasmModule, WasmEngine, WasmGa, clean_polygon_wasm, offset_polygon_wasm };
       return wasmReady;
     });
   }
